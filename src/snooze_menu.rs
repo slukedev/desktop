@@ -1,6 +1,7 @@
 //! The Snooze menu: quick times with the date each comes back, a calendar to pick a day, and
 //! a switch to come back only if nobody has replied. A small window of its own, like the
-//! toolbar menus, so it floats above the email's web view.
+//! toolbar menus, so it floats above the email's web view. The composer's Send later is the
+//! same menu, with its own times and no switch (`Purpose`).
 
 use chrono::{Datelike, Duration as Days, Local, NaiveDate};
 
@@ -31,6 +32,60 @@ const CHIP_INSET: f32 = 4.;
 const HOURS: std::ops::RangeInclusive<u32> = 6..=21;
 const TIME_GRID: f32 = 4. * CHIP + 5. * CHIP_GAP;
 
+/// What a time picked in the menu is for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Purpose {
+    /// Snoozing the threads it was opened for.
+    Snooze,
+    /// Sending the open composer's message then (`Nimbra::schedule_send`).
+    SendLater,
+    /// A new time for the scheduled message open in Scheduled (`Nimbra::reschedule_picked`).
+    Reschedule,
+}
+
+impl Purpose {
+    /// The menu's title, over its times.
+    fn title(self) -> &'static str {
+        match self {
+            Purpose::Snooze => "Snooze",
+            Purpose::SendLater => "Send later",
+            Purpose::Reschedule => "Change time",
+        }
+    }
+
+    /// The button under the calendar.
+    fn confirm(self) -> &'static str {
+        match self {
+            Purpose::Snooze => "Snooze",
+            Purpose::SendLater => "Schedule",
+            Purpose::Reschedule => "Reschedule",
+        }
+    }
+
+    /// Only a snooze can wait for a reply.
+    fn has_switch(self) -> bool {
+        self == Purpose::Snooze
+    }
+
+    /// The times at the top of the list.
+    fn times(self) -> Vec<SnoozeChoice> {
+        match self {
+            Purpose::Snooze => quick_times(),
+            Purpose::SendLater | Purpose::Reschedule => Nimbra::send_later_choices()
+                .into_iter()
+                .map(|(label, hint, at)| SnoozeChoice {
+                    icon: "clock",
+                    label,
+                    hint,
+                    header: None,
+                    until_ms: at,
+                    no_reply: false,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
     List,
@@ -39,9 +94,17 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    fn height(self, rows: usize) -> f32 {
+    /// How tall the menu is with `rows` times, and the reply switch under them or not.
+    fn height(self, rows: usize, switch: bool) -> f32 {
         match self {
-            Mode::List => CHROME + HEADER + rows as f32 * ROW + DIVIDER + ROW + DIVIDER + ROW,
+            Mode::List => {
+                CHROME
+                    + HEADER
+                    + rows as f32 * ROW
+                    + DIVIDER
+                    + ROW
+                    + if switch { DIVIDER + ROW } else { 0. }
+            }
             Mode::Calendar(_, hours) => {
                 CHROME
                     + CAL_HEAD
@@ -64,9 +127,9 @@ impl Mode {
 fn when_text(when: chrono::DateTime<Local>) -> String {
     let days = (when.date_naive() - Local::now().date_naive()).num_days();
     match days {
-        0 => when.format("Today, %-I:%M %p").to_string(),
-        1..=6 => when.format("%a, %-I:%M %p").to_string(),
-        _ => when.format("%a, %b %-d, %-I:%M %p").to_string(),
+        0 => format!("Today, {}", crate::when::local(when, crate::when::TIME)),
+        1..=6 => crate::when::local(when, crate::when::WEEKDAY_TIME),
+        _ => crate::when::local(when, crate::when::WEEKDAY_DAY_TIME),
     }
 }
 
@@ -112,15 +175,111 @@ fn first_open_day(time: (u32, u32)) -> NaiveDate {
     nimbra_core::snooze::first_open_day(time, Local::now())
 }
 
-/// "9:00 AM".
+/// "9:00 AM", or "09:00" on a 24-hour Mac.
 fn time_text((hour, minute): (u32, u32)) -> String {
-    chrono::NaiveTime::from_hms_opt(hour, minute, 0)
-        .map(|t| t.format("%-I:%M %p").to_string())
-        .unwrap_or_default()
+    crate::when::clock(hour, minute, crate::when::TIME)
+}
+
+/// A place in the calendar the keyboard stops on, in the order Tab goes through them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Stop {
+    /// The month before (only from this month on).
+    Prev,
+    /// The month after.
+    Next,
+    /// The days: one stop, the arrows move the picked day.
+    Grid,
+    /// The Time row, which opens and folds the hours.
+    Time,
+    /// The field to type any time in (while the hours are open).
+    Typed,
+    /// The hours: one stop, the arrows move between them.
+    Hours,
+    /// Quick times, back to the list.
+    Quick,
+    /// Snooze or Schedule.
+    Confirm,
+}
+
+/// The calendar's stops as it shows them: Prev only while there is a month to go back to,
+/// the field and the hours only while they are open, the button only once it can be pressed.
+fn stops(can_go_back: bool, hours: bool, ready: bool) -> Vec<Stop> {
+    let mut all = Vec::with_capacity(8);
+    if can_go_back {
+        all.push(Stop::Prev);
+    }
+    all.extend([Stop::Next, Stop::Grid, Stop::Time]);
+    if hours {
+        all.extend([Stop::Typed, Stop::Hours]);
+    }
+    all.push(Stop::Quick);
+    if ready {
+        all.push(Stop::Confirm);
+    }
+    all
+}
+
+/// The stop `by` (1 for Tab, -1 for Shift-Tab) after `from`, round the end. From a stop
+/// that is not there (gone since), Tab starts at the days.
+fn step_stop(all: &[Stop], from: Stop, by: i32) -> Stop {
+    let Some(at) = all.iter().position(|s| *s == from) else {
+        return Stop::Grid;
+    };
+    let n = all.len() as i32;
+    all[(at as i32 + by).rem_euclid(n) as usize]
+}
+
+/// The day `by` days on from `day`, never before `today` (a day gone by can't be picked).
+fn moved_day(day: NaiveDate, by: i64, today: NaiveDate) -> NaiveDate {
+    (day + Days::days(by)).max(today)
+}
+
+/// The same day `by` months on (the month's last day when it is shorter), never before
+/// `today`.
+fn moved_month(day: NaiveDate, by: i32, today: NaiveDate) -> NaiveDate {
+    let months = chrono::Months::new(by.unsigned_abs());
+    let moved = if by >= 0 {
+        day.checked_add_months(months)
+    } else {
+        day.checked_sub_months(months)
+    };
+    moved.unwrap_or(day).max(today)
+}
+
+/// The Monday (`end` false) or Sunday (`end` true) of `day`'s week, never before `today`.
+fn week_edge(day: NaiveDate, end: bool, today: NaiveDate) -> NaiveDate {
+    let from_monday = day.weekday().num_days_from_monday() as i64;
+    let by = if end { 6 - from_monday } else { -from_monday };
+    moved_day(day, by, today)
+}
+
+/// The first day of `day`'s month.
+fn month_of(day: NaiveDate) -> NaiveDate {
+    day.with_day(1).unwrap_or(day)
+}
+
+/// The hour `by` chips on from `hour` (← and → by one, ↑ and ↓ by a row of four), kept
+/// within the hours offered.
+fn moved_hour(hour: u32, by: i32) -> u32 {
+    (hour as i32 + by).clamp(*HOURS.start() as i32, *HOURS.end() as i32) as u32
+}
+
+/// The quarter hour after (`by` 1) or before (-1) `time`, round midnight: ↑ and ↓ in the
+/// time field.
+fn stepped_time((hour, minute): (u32, u32), by: i32) -> (u32, u32) {
+    let now = (hour * 60 + minute) as i32;
+    let next = if by > 0 {
+        (now / 15 + 1) * 15
+    } else {
+        (now + 14) / 15 * 15 - 15
+    };
+    let next = next.rem_euclid(24 * 60) as u32;
+    (next / 60, next % 60)
 }
 
 pub(super) struct SnoozeMenu {
     owner: gpui::WeakEntity<Nimbra>,
+    purpose: Purpose,
     mode: Mode,
     choices: Vec<SnoozeChoice>,
     /// Come back only if nobody replied (a reminder).
@@ -134,8 +293,14 @@ pub(super) struct SnoozeMenu {
     /// What is typed there is not a time.
     typed_bad: bool,
     _typing: gpui::Subscription,
-    /// The row lit for the keyboard: the times, then Pick a date, then the switch.
+    /// The row lit for the keyboard: the times, then Pick a date, then the switch (Snooze).
     sel: usize,
+    /// Where the keyboard is in the calendar, and whether it shows (once a key moved it:
+    /// a click hides it again).
+    stop: Stop,
+    ring: bool,
+    /// The hour the keyboard is on while the hours are the stop.
+    chip: u32,
     dark: bool,
     focus: gpui::FocusHandle,
     was_active: bool,
@@ -145,14 +310,18 @@ pub(super) struct SnoozeMenu {
 
 impl SnoozeMenu {
     fn rows(&self) -> usize {
-        self.choices.len() + 2
+        self.choices.len() + 1 + usize::from(self.purpose.has_switch())
     }
 
     fn pick(&mut self, choice: SnoozeChoice, window: &mut Window, cx: &mut Context<Self>) {
-        let alert = self.alert;
+        let (alert, purpose) = (self.alert, self.purpose);
         window.remove_window();
         self.owner
-            .update(cx, |owner, cx| owner.snooze_picked(choice, alert, cx))
+            .update(cx, |owner, cx| match purpose {
+                Purpose::Snooze => owner.snooze_picked(choice, alert, cx),
+                Purpose::SendLater => owner.send_later_picked(choice.until_ms, cx),
+                Purpose::Reschedule => owner.reschedule_picked(choice.until_ms, cx),
+            })
             .ok();
     }
 
@@ -163,11 +332,14 @@ impl SnoozeMenu {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let origin = window.bounds().origin;
+        let (origin, purpose) = (window.bounds().origin, self.purpose);
+        let display = crate::popup::display_of(window, cx);
+        let keys = self.ring.then_some(self.stop);
         window.remove_window();
         self.owner
             .update(cx, |owner, cx| {
-                owner.open_snooze_window(origin, Mode::Calendar(month, hours), cx)
+                owner.snooze_keys = keys;
+                owner.open_snooze_window(origin, display, Mode::Calendar(month, hours), purpose, cx)
             })
             .ok();
     }
@@ -177,14 +349,19 @@ impl SnoozeMenu {
         day_time(self.day, self.time)
     }
 
-    /// Snoozes until the day and time picked in the calendar.
+    /// Snoozes (or schedules) for the day and time picked in the calendar; nothing while
+    /// that time is already gone.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What is typed in the time field and isn't a time is not taken for one.
+        if self.typed_bad {
+            return;
+        }
         let Some(when) = self.chosen() else {
             return;
         };
         let picked = SnoozeChoice {
             icon: "calendar",
-            label: self.day.format("%A, %B %-d").to_string(),
+            label: crate::when::day(self.day, crate::when::FULL_DAY),
             hint: when_text(when),
             header: None,
             until_ms: when.timestamp_millis(),
@@ -232,13 +409,30 @@ impl SnoozeMenu {
         self.calendar(month, false, window, cx);
     }
 
-    /// From the calendar back to the quick times.
+    /// ↑ or ↓ in the time field: the quarter hour after or before, written in it.
+    fn step_typed(&mut self, by: i32, cx: &mut Context<Self>) {
+        let time = stepped_time(self.time, by);
+        let text = time_text(time);
+        let end = text.len();
+        self.typed.update(cx, |field, cx| field.set(text, end, cx));
+        self.time = time;
+        self.typed_bad = false;
+        self.owner
+            .update(cx, |owner, _| owner.snooze_time = time)
+            .ok();
+        cx.notify();
+    }
+
+    /// From the calendar back to the quick times (on Pick a date, if the keyboard came).
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let origin = window.bounds().origin;
+        let (origin, purpose) = (window.bounds().origin, self.purpose);
+        let display = crate::popup::display_of(window, cx);
+        let keys = self.ring.then_some(Stop::Grid);
         window.remove_window();
         self.owner
             .update(cx, |owner, cx| {
-                owner.open_snooze_window(origin, Mode::List, cx)
+                owner.snooze_keys = keys;
+                owner.open_snooze_window(origin, display, Mode::List, purpose, cx)
             })
             .ok();
     }
@@ -258,7 +452,7 @@ impl SnoozeMenu {
         } else if index == self.choices.len() {
             let today = Local::now().date_naive();
             self.calendar(today.with_day(1).unwrap_or(today), false, window, cx);
-        } else {
+        } else if self.purpose.has_switch() {
             self.toggle_alert(cx);
         }
     }
@@ -270,25 +464,194 @@ impl SnoozeMenu {
             .ok();
     }
 
+    /// The keyboard to `stop` (the time field takes the keys itself), its ring showing.
+    fn focus_stop(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop = stop;
+        self.ring = true;
+        if stop == Stop::Typed {
+            window.focus(&self.typed.focus_handle(cx));
+        } else {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    /// Tab (`by` 1) or Shift-Tab (-1) in the calendar.
+    fn tab(&mut self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Mode::Calendar(first, hours) = self.mode else {
+            return;
+        };
+        let all = stops(self.can_go_back(first), hours, self.chosen().is_some());
+        let next = if self.ring {
+            step_stop(&all, self.stop, by)
+        } else {
+            // The first Tab shows where the keyboard already is.
+            self.stop
+        };
+        self.focus_stop(next, window, cx)
+    }
+
+    /// Whether the month before `first` can be shown: not before this month.
+    fn can_go_back(&self, first: NaiveDate) -> bool {
+        let today = Local::now().date_naive();
+        first > month_of(today)
+    }
+
+    /// The day the keyboard is on in the month shown: the picked day, or the month's first
+    /// open day while the picked one is in another month.
+    fn cursor(&self, first: NaiveDate) -> NaiveDate {
+        if month_of(self.day) == first {
+            self.day
+        } else {
+            first.max(Local::now().date_naive())
+        }
+    }
+
+    /// An arrow, Page Up or Down, Home or End on the days: the day picked moves, and the
+    /// month shown follows it.
+    fn move_day(
+        &mut self,
+        key: &str,
+        first: NaiveDate,
+        hours: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let today = Local::now().date_naive();
+        let from = self.cursor(first);
+        let day = match key {
+            "left" => moved_day(from, -1, today),
+            "right" => moved_day(from, 1, today),
+            "up" => moved_day(from, -7, today),
+            "down" => moved_day(from, 7, today),
+            "pageup" => moved_month(from, -1, today),
+            "pagedown" => moved_month(from, 1, today),
+            "home" => week_edge(from, false, today),
+            "end" => week_edge(from, true, today),
+            _ => return,
+        };
+        self.ring = true;
+        self.set_day(day, cx);
+        if month_of(day) != first {
+            self.calendar(month_of(day), hours, window, cx);
+        }
+    }
+
+    /// Space on a stop: what a click on it does. Return on the hours too.
+    fn press(
+        &mut self,
+        first: NaiveDate,
+        hours: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.stop {
+            Stop::Prev => {
+                if let Some(prev) = first.checked_sub_months(chrono::Months::new(1)) {
+                    self.calendar(prev, hours, window, cx)
+                }
+            }
+            Stop::Next => {
+                if let Some(next) = first.checked_add_months(chrono::Months::new(1)) {
+                    self.calendar(next, hours, window, cx)
+                }
+            }
+            Stop::Grid => {
+                let day = self.cursor(first);
+                self.set_day(day, cx)
+            }
+            Stop::Time => {
+                // Opening them, the keyboard goes on to the field to type a time in.
+                self.stop = if hours { Stop::Time } else { Stop::Typed };
+                self.calendar(first, !hours, window, cx)
+            }
+            Stop::Typed => {}
+            Stop::Hours => {
+                self.stop = Stop::Time;
+                let hour = self.chip;
+                self.set_time(first, (hour, 0), window, cx)
+            }
+            Stop::Quick => self.back(window, cx),
+            Stop::Confirm => self.confirm(window, cx),
+        }
+    }
+
     fn key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match (self.mode, event.keystroke.key.as_str()) {
-            (_, "escape") => self.dismiss(window, cx),
-            (Mode::List, "down") => {
-                self.sel = (self.sel + 1) % self.rows();
-                cx.notify();
-            }
-            (Mode::List, "up") => {
-                self.sel = (self.sel + self.rows() - 1) % self.rows();
-                cx.notify();
-            }
-            (Mode::List, "enter" | "space") => self.activate(self.sel, window, cx),
-            (Mode::Calendar(..), "backspace")
-                if !self.typed.focus_handle(cx).is_focused(window) =>
-            {
-                self.back(window, cx)
-            }
-            (Mode::Calendar(..), "enter") => self.confirm(window, cx),
-            _ => {}
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.as_str();
+        let shift = keystroke.modifiers.shift;
+        // The time field takes its own keys (Tab, the arrows and Return come back from it as
+        // its events); Esc still goes back from there.
+        if self.typed.focus_handle(cx).is_focused(window) && key != "escape" {
+            return;
+        }
+        if keystroke.modifiers.platform || keystroke.modifiers.control || keystroke.modifiers.alt {
+            return;
+        }
+        match self.mode {
+            Mode::List => match key {
+                "escape" => self.dismiss(window, cx),
+                "down" | "tab" if !(key == "tab" && shift) => {
+                    self.sel = (self.sel + 1) % self.rows();
+                    cx.notify();
+                }
+                "up" | "tab" => {
+                    self.sel = (self.sel + self.rows() - 1) % self.rows();
+                    cx.notify();
+                }
+                "enter" | "space" => {
+                    self.ring = true;
+                    self.activate(self.sel, window, cx)
+                }
+                // → opens Pick a date, as a submenu opens.
+                "right" if self.sel == self.choices.len() => {
+                    self.ring = true;
+                    self.activate(self.sel, window, cx)
+                }
+                _ => {}
+            },
+            Mode::Calendar(first, hours) => match key {
+                // One step back: to the quick times.
+                "escape" | "backspace" => {
+                    self.ring = self.ring || key == "escape";
+                    self.back(window, cx)
+                }
+                "tab" => self.tab(if shift { -1 } else { 1 }, window, cx),
+                "enter" if self.stop == Stop::Hours => self.press(first, hours, window, cx),
+                "enter" => {
+                    if self.stop == Stop::Grid {
+                        let day = self.cursor(first);
+                        self.set_day(day, cx);
+                    }
+                    self.confirm(window, cx)
+                }
+                "space" => {
+                    self.ring = true;
+                    self.press(first, hours, window, cx)
+                }
+                "left" | "right" | "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+                    if self.stop == Stop::Grid =>
+                {
+                    self.move_day(key, first, hours, window, cx)
+                }
+                // The month shown moves with Page Up and Down from anywhere.
+                "pageup" | "pagedown" => {
+                    self.stop = Stop::Grid;
+                    self.move_day(key, first, hours, window, cx)
+                }
+                "left" | "right" | "up" | "down" if self.stop == Stop::Hours => {
+                    let by = match key {
+                        "left" => -1,
+                        "right" => 1,
+                        "up" => -4,
+                        _ => 4,
+                    };
+                    self.chip = moved_hour(self.chip, by);
+                    self.ring = true;
+                    cx.notify();
+                }
+                _ => {}
+            },
         }
     }
 
@@ -361,7 +724,7 @@ impl SnoozeMenu {
                     .flex()
                     .items_center()
                     .px(dp(10.))
-                    .child(meta("Snooze", t.text3)),
+                    .child(meta(self.purpose.title(), t.text3)),
             )
             .children(times)
             .child(divider())
@@ -376,14 +739,15 @@ impl SnoozeMenu {
                         }),
                     ),
             )
-            .child(divider())
-            .child(
-                row(alert_row)
-                    .child(icon("bell", 16., t.amber))
-                    .child(div().flex_1().child("Only if nobody replies"))
-                    .child(switch)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_alert(cx))),
-            )
+            .when(self.purpose.has_switch(), |d| {
+                d.child(divider()).child(
+                    row(alert_row)
+                        .child(icon("bell", 16., t.amber))
+                        .child(div().flex_1().child("Only if nobody replies"))
+                        .child(switch)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_alert(cx))),
+                )
+            })
     }
 
     fn month(&self, first: NaiveDate, hours: bool, t: &Theme, cx: &mut Context<Self>) -> Div {
@@ -397,10 +761,17 @@ impl SnoozeMenu {
             .checked_add_months(chrono::Months::new(1))
             .unwrap_or(first);
         // Not before this month.
-        let can_go_back = prev >= today.with_day(1).unwrap_or(today);
-        let nav = |id: &'static str, name: &'static str, enabled: bool| {
+        let can_go_back = self.can_go_back(first);
+        // The keyboard's ring: on the stop it is on, once a key has moved it.
+        let on = |stop: Stop| self.ring && self.stop == stop;
+        let (accent, clear) = (t.violet, gpui::transparent_black());
+        let ring = move |lit: bool| if lit { accent } else { clear };
+        let cursor = self.cursor(first);
+        let nav = |id: &'static str, name: &'static str, enabled: bool, stop: Stop| {
             div()
                 .id(id)
+                .border_1()
+                .border_color(ring(on(stop)))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -426,13 +797,29 @@ impl SnoozeMenu {
                 .items_center()
                 .justify_center()
                 .size(dp(CELL))
+                .rounded(dp(CELL / 2.))
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .items_center()
                         .justify_center()
                         .size(dp(30.))
                         .rounded(dp(15.))
+                        // The keyboard's ring, drawn from the day's own circle so it sits
+                        // around it evenly (the cell's width is not a whole number).
+                        .when(on(Stop::Grid) && date == cursor, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(dp(-3.))
+                                    .left(dp(-3.))
+                                    .size(dp(36.))
+                                    .rounded(dp(18.))
+                                    .border_2()
+                                    .border_color(accent),
+                            )
+                        })
                         .when(is_today && !picked_day, |d| {
                             d.border_1().border_color(t.violet)
                         })
@@ -469,23 +856,26 @@ impl SnoozeMenu {
                     .items_center()
                     .gap(dp(4.))
                     .px(dp(4.))
-                    .child(
-                        nav("snooze-prev", "back", can_go_back).when(can_go_back, |d| {
+                    .child(nav("snooze-prev", "back", can_go_back, Stop::Prev).when(
+                        can_go_back,
+                        |d| {
                             d.on_click(cx.listener(move |this, _, window, cx| {
                                 this.calendar(prev, hours, window, cx)
                             }))
-                        }),
-                    )
+                        },
+                    ))
                     .child(
                         div()
                             .flex_1()
                             .text_center()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(first.format("%B %Y").to_string()),
+                            .child(crate::when::day(first, crate::when::MONTH_YEAR)),
                     )
-                    .child(nav("snooze-next", "next", true).on_click(cx.listener(
-                        move |this, _, window, cx| this.calendar(next, hours, window, cx),
-                    ))),
+                    .child(
+                        nav("snooze-next", "next", true, Stop::Next).on_click(cx.listener(
+                            move |this, _, window, cx| this.calendar(next, hours, window, cx),
+                        )),
+                    ),
             )
             .child(div().flex().flex_none().h(dp(CAL_DAYS)).children(
                 ["M", "T", "W", "T", "F", "S", "S"].into_iter().map(|d| {
@@ -518,6 +908,8 @@ impl SnoozeMenu {
                     .mx(dp(CHIP_INSET))
                     .px(dp(10.))
                     .rounded(dp(8.))
+                    .border_1()
+                    .border_color(ring(on(Stop::Time)))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .when(hours, |d| d.bg(hover))
@@ -545,6 +937,8 @@ impl SnoozeMenu {
                         .border_1()
                         .border_color(if self.typed_bad {
                             t.rose
+                        } else if on(Stop::Typed) {
+                            accent
                         } else {
                             t.border_strong
                         })
@@ -561,6 +955,7 @@ impl SnoozeMenu {
                         .px(dp(CHIP_INSET))
                         .children(HOURS.map(|hour| {
                             let chosen = time == (hour, 0);
+                            let focused = on(Stop::Hours) && self.chip == hour;
                             div()
                                 .id(("snooze-hour", hour as usize))
                                 .flex()
@@ -578,11 +973,14 @@ impl SnoozeMenu {
                                         .text_color(t.text2)
                                         .hover(move |s| s.bg(hover))
                                 })
-                                .child(
-                                    chrono::NaiveTime::from_hms_opt(hour, 0, 0)
-                                        .map(|t| t.format("%-I %p").to_string())
-                                        .unwrap_or_default(),
-                                )
+                                // On the violet of the time picked, the ring is the text's
+                                // colour.
+                                .when(focused, |d| {
+                                    d.border_2()
+                                        .border_color(if chosen { t.text } else { accent })
+                                        .when(!chosen, |d| d.text_color(t.text))
+                                })
+                                .child(crate::when::clock(hour, 0, crate::when::HOUR))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.set_time(first, (hour, 0), window, cx)
                                 }))
@@ -611,7 +1009,11 @@ impl SnoozeMenu {
                             .rounded(dp(9.))
                             .bg(t.hover)
                             .border_1()
-                            .border_color(t.border_strong)
+                            .border_color(if on(Stop::Quick) {
+                                accent
+                            } else {
+                                t.border_strong
+                            })
                             .cursor_pointer()
                             .hover(move |s| s.bg(selected))
                             .text_size(dp(12.))
@@ -624,7 +1026,11 @@ impl SnoozeMenu {
                     )
                     .child({
                         let ready = self.chosen().is_some();
-                        let label = if ready { "Snooze" } else { "Pick a later time" };
+                        let label = if ready {
+                            self.purpose.confirm()
+                        } else {
+                            "Pick a later time"
+                        };
                         let button = button(t, ButtonKind::Primary, label, Some("↵"))
                             .text_size(dp(12.))
                             .h(dp(FOOT_BUTTON))
@@ -637,7 +1043,16 @@ impl SnoozeMenu {
                                     cx.listener(|this, _, window, cx| this.confirm(window, cx)),
                                 )
                             });
-                        crate::ui::glow(button, "snooze-confirm", true)
+                        // Its ring sits just outside it, over the violet; a clear one keeps
+                        // the button where it is when it doesn't show.
+                        div()
+                            .flex_none()
+                            .mr(dp(-3.))
+                            .p(dp(1.))
+                            .rounded(dp(12.))
+                            .border_2()
+                            .border_color(ring(on(Stop::Confirm)))
+                            .child(crate::ui::glow(button, "snooze-confirm", true))
                     }),
             )
     }
@@ -662,6 +1077,16 @@ impl Render for SnoozeMenu {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 this.key(event, window, cx)
             }))
+            // A click: the pointer is in charge again, and the keyboard's ring goes.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.ring {
+                        this.ring = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .size_full()
             .p(dp(MENU_MARGIN))
             .font_family(crate::theme::SANS)
@@ -707,16 +1132,24 @@ impl Nimbra {
         if self.compose.is_some() || self.visible().is_empty() {
             return;
         }
+        // In Scheduled, H changes when the open message sends.
+        if self.in_scheduled() {
+            self.open_reschedule_menu(at, window, cx);
+            return;
+        }
         if self.snooze_window.is_some() {
             self.close_snooze_window(cx);
             return;
         }
         self.palette_for = Some(self.meant_for(&self.targets()));
-        // A fresh menu starts from the first open day again.
+        // A fresh menu starts from the first open day again, and as a snooze: "only if
+        // nobody replies" is for the menu it was switched on in, not every one after it.
         self.snooze_day = None;
+        self.snooze_keys = None;
+        self.snooze_alert = fresh_menu_alert();
         let viewport = window.viewport_size();
         let (vw, vh) = (from_screen(viewport.width), from_screen(viewport.height));
-        let height = Mode::List.height(quick_times().len());
+        let height = Mode::List.height(quick_times().len(), true);
         let (x, y) = match at.or(self.snooze_anchor.get()) {
             Some(point) => (from_screen(point.x), from_screen(point.y)),
             // Under the reading pane's toolbar.
@@ -733,19 +1166,117 @@ impl Nimbra {
             origin.x + to_screen(left - MENU_MARGIN),
             origin.y + to_screen(top - MENU_MARGIN),
         );
-        self.open_snooze_window(origin, mode, cx);
+        let display = crate::popup::display_of(window, cx);
+        self.open_snooze_window(origin, display, mode, Purpose::Snooze, cx);
+    }
+
+    /// Opens Send later's menu above the composer's Send later button (its times, then
+    /// Pick a date), or closes it when it is open.
+    pub(super) fn open_send_later_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_send_later_in(Mode::List, window, cx)
+    }
+
+    /// The same, showing `mode` first.
+    pub(super) fn open_send_later_in(
+        &mut self,
+        mode: Mode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((full, size, position)) =
+            self.compose.as_ref().map(|c| (c.full, c.size, c.position))
+        else {
+            return;
+        };
+        if self.snooze_window.is_some() {
+            self.close_snooze_window(cx);
+            return;
+        }
+        self.close_menu_window(cx);
+        self.snooze_day = None;
+        self.snooze_keys = None;
+        let viewport = window.viewport_size();
+        let (vw, vh) = (from_screen(viewport.width), from_screen(viewport.height));
+        let height = Mode::List.height(Purpose::SendLater.times().len(), false);
+        // Its right edge near the Send later button's, above the footer.
+        let (left, top) = if full {
+            (vw - WIDTH - 110., vh - height - 64.)
+        } else {
+            let (w, h) = size;
+            let (l, t) = position.unwrap_or((((vw - w) / 2.).max(0.), 96.));
+            (l + w - WIDTH - 90., t + h - height - 56.)
+        };
+        let left = left.min(vw - WIDTH - 8.).max(8.);
+        let top = top.min(vh - height - 8.).max(8.);
+        let origin = window.bounds().origin;
+        let origin = gpui::point(
+            origin.x + to_screen(left - MENU_MARGIN),
+            origin.y + to_screen(top - MENU_MARGIN),
+        );
+        let display = crate::popup::display_of(window, cx);
+        self.open_snooze_window(origin, display, mode, Purpose::SendLater, cx);
+    }
+
+    /// Change time's menu, under its button (or the reading pane's toolbar), for the
+    /// scheduled message open in Scheduled: Send later's times, then Pick a date.
+    pub(super) fn open_reschedule_menu(
+        &mut self,
+        at: Option<gpui::Point<gpui::Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.snooze_window.is_some() {
+            self.close_snooze_window(cx);
+            return;
+        }
+        let Some(waiting) = self.open_waiting() else {
+            return;
+        };
+        self.rescheduling = Some((waiting.account, waiting.item.draft_id));
+        self.close_menu_window(cx);
+        self.snooze_day = None;
+        let viewport = window.viewport_size();
+        let (vw, vh) = (from_screen(viewport.width), from_screen(viewport.height));
+        let height = Mode::List.height(Purpose::Reschedule.times().len(), false);
+        let (x, y) = match at.or(self.snooze_anchor.get()) {
+            Some(point) => (from_screen(point.x), from_screen(point.y)),
+            None => {
+                let pane_left = if self.sidebar_open { self.side_w() } else { 0. }
+                    + if self.list_open { self.list_width } else { 0. };
+                (pane_left + 110., crate::ui::top_bar() - 4.)
+            }
+        };
+        let left = x.min(vw - WIDTH - 8.).max(8.);
+        let top = y.min(vh - height - 8.).max(8.);
+        let origin = window.bounds().origin;
+        let origin = gpui::point(
+            origin.x + to_screen(left - MENU_MARGIN),
+            origin.y + to_screen(top - MENU_MARGIN),
+        );
+        let display = crate::popup::display_of(window, cx);
+        self.open_snooze_window(origin, display, Mode::List, Purpose::Reschedule, cx);
+    }
+
+    /// A Send later time was picked: the open message is scheduled for it.
+    fn send_later_picked(&mut self, at: i64, cx: &mut Context<Self>) {
+        self.snooze_window = None;
+        if at > chrono::Utc::now().timestamp_millis() {
+            self.schedule_send(at, cx);
+        }
     }
 
     /// The menu's window, its top-left corner (margin included) at `origin` on screen.
     pub(super) fn open_snooze_window(
         &mut self,
         origin: gpui::Point<gpui::Pixels>,
+        display: Option<gpui::DisplayId>,
         mode: Mode,
+        purpose: Purpose,
         cx: &mut Context<Self>,
     ) {
         self.close_snooze_window(cx);
-        let choices = quick_times();
-        let height = mode.height(choices.len());
+        let choices = purpose.times();
+        let height = mode.height(choices.len(), purpose.has_switch());
         let bounds = gpui::Bounds::new(
             origin,
             gpui::size(
@@ -759,20 +1290,20 @@ impl Nimbra {
             self.snooze_alert,
             self.snooze_time,
         );
+        // Where the keyboard was before the menu changed (its month, its hours, back to the
+        // list), if a key had moved it.
+        let keys = self.snooze_keys.take();
+        let today = Local::now().date_naive();
         let day = self
             .snooze_day
             .filter(|d| *d >= Local::now().date_naive())
             .unwrap_or_else(|| first_open_day(time));
-        // Kept on screen as it grows (the hours open downwards).
-        let origin = match cx
-            .displays()
-            .into_iter()
-            .map(|d| d.bounds())
-            .find(|b| b.contains(&origin))
-        {
+        // Kept on its display as it grows (the hours open downwards). `origin` is relative
+        // to that display, as the bounds of the window it was placed by are.
+        let origin = match display.and_then(|id| cx.find_display(id)) {
             Some(screen) => {
-                let bottom = screen.bottom() - bounds.size.height - to_screen(8.);
-                gpui::point(origin.x, origin.y.min(bottom).max(screen.top()))
+                let bottom = screen.bounds().size.height - bounds.size.height - to_screen(8.);
+                gpui::point(origin.x, origin.y.min(bottom).max(px(0.)))
             }
             None => origin,
         };
@@ -782,6 +1313,7 @@ impl Nimbra {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
                 titlebar: None,
                 kind: gpui::WindowKind::PopUp,
+                display_id: display,
                 focus: true,
                 is_movable: false,
                 is_resizable: false,
@@ -838,18 +1370,41 @@ impl Nimbra {
                             match event {
                                 crate::input::InputEvent::Changed => this.typed_time(cx),
                                 crate::input::InputEvent::Enter => this.confirm(window, cx),
+                                crate::input::InputEvent::Up => this.step_typed(1, cx),
+                                crate::input::InputEvent::Down => this.step_typed(-1, cx),
+                                crate::input::InputEvent::Tab => this.tab(1, window, cx),
+                                crate::input::InputEvent::BackTab => this.tab(-1, window, cx),
                                 _ => {}
                             }
                         },
                     );
                     // With the hours open, typing goes straight to the time.
-                    if matches!(mode, Mode::Calendar(_, true)) {
+                    let stop = match (mode, keys) {
+                        // Back in this month, there is no month before to stay on.
+                        (Mode::Calendar(first, _), Some(Stop::Prev))
+                            if first <= month_of(today) =>
+                        {
+                            Stop::Next
+                        }
+                        (Mode::Calendar(_, false), Some(Stop::Typed | Stop::Hours)) => Stop::Time,
+                        (_, Some(stop)) => stop,
+                        (Mode::Calendar(_, true), None) => Stop::Typed,
+                        _ => Stop::Grid,
+                    };
+                    if matches!(mode, Mode::Calendar(..)) && stop == Stop::Typed {
                         window.focus(&typed.focus_handle(cx));
                     } else {
                         window.focus(&focus);
                     }
+                    // Back from the calendar with the keys: on Pick a date.
+                    let sel = if keys.is_some() && mode == Mode::List {
+                        choices.len()
+                    } else {
+                        0
+                    };
                     SnoozeMenu {
                         owner,
+                        purpose,
                         mode,
                         choices,
                         alert,
@@ -858,7 +1413,11 @@ impl Nimbra {
                         typed,
                         typed_bad: false,
                         _typing,
-                        sel: 0,
+                        // Back from the calendar with the keys: on Pick a date.
+                        sel,
+                        stop,
+                        ring: keys.is_some(),
+                        chip: if HOURS.contains(&time.0) { time.0 } else { 9 },
                         dark,
                         focus,
                         was_active: false,
@@ -897,7 +1456,7 @@ impl Nimbra {
         }
         self.snooze(
             SnoozeChoice {
-                no_reply: alert,
+                no_reply: picked_no_reply(&choice, alert),
                 ..choice
             },
             cx,
@@ -905,12 +1464,125 @@ impl Nimbra {
     }
 }
 
+/// The "only if nobody replies" switch as a newly opened menu shows it: off.
+fn fresh_menu_alert() -> bool {
+    false
+}
+
+/// Whether a time picked in the menu is a reminder: the switch is on, or the time is one
+/// of the reminders itself.
+fn picked_no_reply(choice: &SnoozeChoice, alert: bool) -> bool {
+    alert || choice.no_reply
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_time_reads_on_the_twelve_hour_clock() {
-        assert_eq!(time_text((21, 0)), "9:00 PM");
+    fn the_reply_switch_is_off_in_each_new_menu_and_kept_within_one() {
+        assert!(!fresh_menu_alert());
+        let time = quick_times().remove(0);
+        assert!(!picked_no_reply(&time, false));
+        assert!(picked_no_reply(&time, true));
+        let reminder = SnoozeChoice {
+            no_reply: true,
+            ..time
+        };
+        assert!(picked_no_reply(&reminder, false));
+    }
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn the_arrows_move_by_day_and_week_across_months_and_years() {
+        let today = d(2026, 11, 29);
+        assert_eq!(moved_day(d(2026, 11, 30), 1, today), d(2026, 12, 1));
+        assert_eq!(moved_day(d(2026, 12, 31), 1, today), d(2027, 1, 1));
+        assert_eq!(moved_day(d(2026, 12, 28), 7, today), d(2027, 1, 4));
+        assert_eq!(moved_day(d(2027, 1, 3), -7, today), d(2026, 12, 27));
+        assert_eq!(moved_day(d(2027, 3, 1), -1, today), d(2027, 2, 28));
+        assert_eq!(moved_day(d(2028, 3, 1), -1, today), d(2028, 2, 29));
+    }
+
+    #[test]
+    fn a_day_gone_by_cant_be_reached() {
+        let today = d(2026, 11, 29);
+        assert_eq!(moved_day(today, -1, today), today);
+        assert_eq!(moved_day(d(2026, 12, 2), -7, today), today);
+        assert_eq!(moved_month(d(2026, 12, 15), -1, today), today);
+        assert_eq!(moved_month(today, -3, today), today);
+        // Sunday the 29th: its week's Monday is gone by.
+        assert_eq!(week_edge(today, false, today), today);
+    }
+
+    #[test]
+    fn page_up_and_down_keep_the_day_within_the_month() {
+        let today = d(2026, 1, 1);
+        assert_eq!(moved_month(d(2026, 1, 31), 1, today), d(2026, 2, 28));
+        assert_eq!(moved_month(d(2028, 1, 31), 1, today), d(2028, 2, 29));
+        assert_eq!(moved_month(d(2026, 12, 15), 1, today), d(2027, 1, 15));
+        assert_eq!(moved_month(d(2027, 1, 15), -1, today), d(2026, 12, 15));
+        assert_eq!(moved_month(d(2026, 3, 31), -1, today), d(2026, 2, 28));
+        assert_eq!(month_of(d(2026, 12, 15)), d(2026, 12, 1));
+    }
+
+    #[test]
+    fn home_and_end_go_to_the_weeks_monday_and_sunday() {
+        let today = d(2026, 1, 1);
+        // Wednesday 30 December 2026.
+        assert_eq!(week_edge(d(2026, 12, 30), false, today), d(2026, 12, 28));
+        assert_eq!(week_edge(d(2026, 12, 30), true, today), d(2027, 1, 3));
+        assert_eq!(week_edge(d(2026, 12, 28), false, today), d(2026, 12, 28));
+    }
+
+    #[test]
+    fn tab_goes_round_the_calendars_stops_in_order() {
+        let all = stops(true, true, true);
+        assert_eq!(
+            all,
+            [
+                Stop::Prev,
+                Stop::Next,
+                Stop::Grid,
+                Stop::Time,
+                Stop::Typed,
+                Stop::Hours,
+                Stop::Quick,
+                Stop::Confirm
+            ]
+        );
+        assert_eq!(step_stop(&all, Stop::Confirm, 1), Stop::Prev);
+        assert_eq!(step_stop(&all, Stop::Prev, -1), Stop::Confirm);
+        assert_eq!(step_stop(&all, Stop::Time, 1), Stop::Typed);
+        // This month: no month before. Hours folded, and a time gone by: no button.
+        let all = stops(false, false, false);
+        assert_eq!(all, [Stop::Next, Stop::Grid, Stop::Time, Stop::Quick]);
+        assert_eq!(step_stop(&all, Stop::Quick, 1), Stop::Next);
+        assert_eq!(step_stop(&all, Stop::Confirm, 1), Stop::Grid);
+    }
+
+    #[test]
+    fn the_hours_and_the_typed_time_step() {
+        assert_eq!(moved_hour(9, 1), 10);
+        assert_eq!(moved_hour(9, 4), 13);
+        assert_eq!(moved_hour(6, -1), 6);
+        assert_eq!(moved_hour(20, 4), 21);
+        assert_eq!(stepped_time((9, 0), 1), (9, 15));
+        assert_eq!(stepped_time((9, 0), -1), (8, 45));
+        assert_eq!(stepped_time((9, 7), 1), (9, 15));
+        assert_eq!(stepped_time((9, 7), -1), (9, 0));
+        assert_eq!(stepped_time((23, 50), 1), (0, 0));
+        assert_eq!(stepped_time((0, 0), -1), (23, 45));
+    }
+
+    #[test]
+    fn a_time_reads_on_the_macs_own_clock() {
+        // "9:00 PM" or "21:00", as the Mac is set.
+        let text = time_text((21, 0));
+        assert!(text.contains(":00"), "{text}");
+        assert!(text.contains('9') || text.contains("21"), "{text}");
     }
 }

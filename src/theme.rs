@@ -30,10 +30,6 @@ pub struct Theme {
     pub raised: Hsla,
     pub hover: Hsla,
     pub selected: Hsla,
-    /// The open mailbox's pill in the sidebar, and how opaque it comes out: less than the
-    /// sidebar around it, so that more of the blurred desktop shows through.
-    pub glass: Hsla,
-    pub glass_opacity: f32,
     pub border: Hsla,
     pub border_strong: Hsla,
     pub text: Hsla,
@@ -60,8 +56,6 @@ impl Theme {
             raised: c(0x17171f, 1.),
             hover: c(0xffffff, 0.045),
             selected: c(0x8b7cff, 0.13),
-            glass: c(0xffffff, 0.12),
-            glass_opacity: 0.75,
             border: c(0xffffff, 0.07),
             border_strong: c(0xffffff, 0.13),
             text: c(0xf5f3ef, 1.),
@@ -88,8 +82,6 @@ impl Theme {
             raised: c(0xffffff, 1.),
             hover: c(0x000000, 0.035),
             selected: c(0x6e5cf6, 0.09),
-            glass: c(0x000000, 0.07),
-            glass_opacity: 0.78,
             border: c(0x000000, 0.07),
             border_strong: c(0x000000, 0.12),
             text: c(0x17161c, 1.),
@@ -145,17 +137,25 @@ pub enum Tone {
 
 impl Tone {
     pub fn gradient(self) -> Background {
-        let (a, b) = match self {
+        let (a, b) = self.stops();
+        gradient(135., c(a, 1.), c(b, 1.))
+    }
+
+    /// The gradient's two colours, as `0xRRGGBB`: top left, then bottom right.
+    pub fn stops(self) -> (u32, u32) {
+        match self {
             Tone::Violet => (0x9b8cff, 0x5b47e0),
             Tone::Rose => (0xff9cc8, 0xe0457f),
             Tone::Amber => (0xffd08a, 0xf07d2e),
             Tone::Mint => (0x8bf0c7, 0x16a979),
             Tone::Sky => (0x9dd8ff, 0x2f7fe0),
             Tone::Graphite => (0x6d6c78, 0x2a2a33),
-        };
-        gradient(135., c(a, 1.), c(b, 1.))
+        }
     }
 }
+
+/// How much of a control shows while it can do nothing.
+pub const DISABLED: f32 = 0.5;
 
 pub const SANS: &str = "Geist";
 pub const MONO: &str = "Geist Mono";

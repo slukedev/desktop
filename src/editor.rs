@@ -36,14 +36,20 @@ pub enum EditorEvent {
     Painted,
     /// The editor got keyboard focus.
     Focused,
-    /// Arrow up at the very start (or Shift-Tab): go to the Subject field.
+    /// Arrow up at the very start, or Shift-Tab (but in a nested list item, which it takes
+    /// back out): go to the Subject field.
     Up,
     /// Escape in the editor.
     Escape,
-    /// ⌘↵, ⌘S or ⌘⇧F in the editor.
+    /// ⌘↵, ⌘S or ⌘⇧F in the editor (or the keys Settings gives them), and ⇧⌘↵ (Send
+    /// later's menu) and ⇧⌘A (Attach files).
     Send,
+    SendLater,
+    Attach,
     Save,
     ToggleFull,
+    /// ⇧⌘V or ⌥⇧⌘V: paste the clipboard's text without formatting (`insert_plain`).
+    PastePlain,
     /// Files dropped on the editor, to attach.
     Dropped(Vec<PathBuf>),
     /// The handle above the signature was clicked: `at` is the handle's bottom left in the
@@ -130,7 +136,10 @@ fn parse(body: &str) -> Option<EditorEvent> {
             "esc" => EditorEvent::Escape,
             "send" => EditorEvent::Send,
             "save" => EditorEvent::Save,
+            "later" => EditorEvent::SendLater,
+            "attach" => EditorEvent::Attach,
             "full" => EditorEvent::ToggleFull,
+            "plain" => EditorEvent::PastePlain,
             _ => return None,
         },
         Raw::Sig { s, x, y } => {
@@ -159,7 +168,9 @@ fn page(nonce: &str) -> String {
 }
 
 // The HTML part sent and a draft's signature: the engine's (both apps send the same).
-pub use nimbra_core::composing::{message_html, own_html, split_signature};
+pub use nimbra_core::composing::{
+    draft_parts, message_html, message_html_quoting, split_signature,
+};
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod platform {
@@ -184,6 +195,10 @@ mod platform {
                 .with_incognito(true)
                 .with_devtools(false)
                 .with_visible(false)
+                // No page colour of WebKit's own: where the page has not painted yet (the
+                // strip a resize uncovers, for a frame) the composer's card shows through,
+                // which is the page's colour, instead of a light flash.
+                .with_transparent(true)
                 .with_ipc_handler(move |request| {
                     if let Some(event) = parse(request.body()) {
                         let _ = events.unbounded_send(event);
@@ -226,6 +241,8 @@ mod platform {
 
         /// Shows composer `session`'s content and the quoted message below it.
         pub fn load(&self, session: u64, html: &str, quoted: &str, focus: bool) {
+            // The shortcuts in effect, which Settings may have changed since the last load.
+            self.call("keys", &[crate::shortcuts::editor_keys()]);
             self.call(
                 "load",
                 &[session.into(), html.into(), quoted.into(), focus.into()],
@@ -250,6 +267,11 @@ mod platform {
         /// What the empty editor says.
         pub fn placeholder(&self, text: &str) {
             self.call("placeholder", &[text.into()]);
+        }
+
+        /// Inserts `text` at the cursor as plain text, with no formatting.
+        pub fn insert_plain(&self, text: &str) {
+            self.call("insertPlain", &[text.into()]);
         }
 
         /// One of the page's formatting commands ("bold", "link", …).
@@ -322,6 +344,7 @@ mod platform {
         pub fn source(&self, _: u64, _: &str) {}
         pub fn placeholder(&self, _: &str) {}
         pub fn exec(&self, _: &str) {}
+        pub fn insert_plain(&self, _: &str) {}
         pub fn theme(&self, _: serde_json::Value) {}
         pub fn focus(&self) {}
         pub fn blur(&self) {}

@@ -107,33 +107,36 @@ impl Nimbra {
 
     fn skeleton_list(&self, t: &Theme) -> Div {
         let (strong, soft) = inks(t);
-        // All, and Unread with room for a count of one digit.
-        let options = [("All", 44.), ("Unread", 77.)];
-        let switch_w = options.iter().map(|(_, w)| w).sum::<f32>() + 2. + 8.;
+        // All and Unread as the list draws them (`list`): an icon and a word each, All on
+        // the active look; Unread without its count, not known yet.
+        let options = [("inbox", "All", 58.), ("mail", "Unread", 86.)];
+        let switch_w = options.iter().map(|(_, _, w)| w).sum::<f32>() + 2.;
         let room = self.list_width - 1. - LIST_LEFT - LIST_RIGHT;
         let compose = HeaderFit::new(room, switch_w, None).compose;
-        let switch = div()
-            .flex()
-            .flex_none()
-            .gap(dp(2.))
-            .p(dp(3.))
-            .rounded(dp(10.))
-            .bg(t.hover)
-            .border_1()
-            .border_color(t.border)
-            .children(options.map(|(label, width)| {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(dp(width))
-                    .h(dp(SEGMENT_H))
-                    .rounded(dp(7.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if label == "All" { t.text } else { t.text3 })
-                    .when(label == "All", |d| d.bg(t.raised))
-                    .child(label)
-            }));
+        let switch =
+            div()
+                .flex()
+                .flex_none()
+                .gap(dp(2.))
+                .children(options.map(|(name, label, width)| {
+                    let active = label == "All";
+                    let color = if active { t.text } else { t.text2 };
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(dp(6.))
+                        .w(dp(width))
+                        .h(dp(30.))
+                        .px(dp(9.))
+                        .rounded(dp(8.))
+                        .text_size(dp(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color)
+                        .when(active, |d| d.bg(t.selected))
+                        .child(icon(name, 16., color))
+                        .child(label)
+                }));
 
         let heading = |width: f32| {
             div()

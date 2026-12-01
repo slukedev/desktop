@@ -1,0 +1,101 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.22745,0.22745,0.24706,1.00000",
+          "srgb:0.07059,0.07059,0.07843,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Flap",
+      "layers": [
+        {
+          "name": "flap",
+          "image-name": "flap.svg",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.15
+      },
+      "specular-specializations": [
+        {
+          "value": true
+        }
+      ]
+    },
+    {
+      "name": "Eclipse",
+      "layers": [
+        {
+          "name": "eclipse-rim",
+          "image-name": "eclipse-rim.svg",
+          "glass": true
+        },
+        {
+          "name": "eclipse-disc",
+          "image-name": "eclipse-disc.svg",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      },
+      "specular-specializations": [
+        {
+          "value": true
+        }
+      ]
+    },
+    {
+      "name": "Light",
+      "layers": [
+        {
+          "name": "corona",
+          "image-name": "corona.svg",
+          "glass": false
+        },
+        {
+          "name": "glow",
+          "image-name": "glow.svg",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

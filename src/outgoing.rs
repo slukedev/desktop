@@ -10,6 +10,12 @@ use crate::outbox::{CaughtUp, catch_up, with_caught_up};
 const MOVING_ATTACHMENTS: &str =
     "The attachments are still moving to the account you picked. Try again in a moment.";
 
+/// What the toast says once a message is scheduled for `when` (as `when::soon` writes it):
+/// it is sent from this Mac, so Nimbra has to be open then.
+pub(super) fn scheduled_notice(when: &str) -> String {
+    format!("Scheduled for {when}. Keep Nimbra open to send it.")
+}
+
 impl Nimbra {
     /// The reconnect loop is no longer wanted: its account was left, or Gmail is back.
     pub(super) fn stop_retrying(&mut self) {
@@ -302,6 +308,55 @@ impl Nimbra {
         .detach();
     }
 
+    /// Lists `account`'s Sent again in the background, after a message went from it, and
+    /// keeps what it finds for when Sent is opened (from memory, or from its store after a
+    /// restart). Nothing is shown if it fails: Sent is listed when it is opened anyway.
+    pub(super) fn refresh_sent(&mut self, account: String, cx: &mut Context<Self>) {
+        if self.is_demo() {
+            return;
+        }
+        let shown = account == self.account_id;
+        let store = if shown {
+            self.store.clone()
+        } else {
+            self.other_stores.get(&account).cloned()
+        };
+        let (Some(client), Some(store)) = (self.client_for(Some(&account)), store) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let listed =
+                cx.background_executor()
+                    .spawn(async move {
+                        nimbra_core::listing::refresh(&*client, &store, View::Sent, None)
+                    })
+                    .await;
+            let Ok(listed) = listed else {
+                return;
+            };
+            this.update(cx, |this, _| {
+                // Kept for the account on screen; another account's is in its store.
+                if account != this.account_id {
+                    return;
+                }
+                let fresh: Vec<Mail> = listed
+                    .rows
+                    .into_iter()
+                    .map(|row| {
+                        let mut mail = Mail::from(row);
+                        mail.refresh_time();
+                        mail
+                    })
+                    .collect();
+                let kept = this.cache.get(&View::Sent).cloned().unwrap_or_default();
+                this.cache
+                    .insert(View::Sent, crate::data::merge(&kept, fresh));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Gmail answered a send, or could not be reached. Its account may not be the one
     /// shown, and may not have been when it was sent.
     fn send_ended(&mut self, job: Arc<Job>, result: anyhow::Result<()>, cx: &mut Context<Self>) {
@@ -316,8 +371,21 @@ impl Nimbra {
             Ok(()) => {
                 self.sends.retain(|j| !Arc::ptr_eq(j, &job));
                 if let Some(at) = parked {
-                    self.parked.remove(at);
+                    let (_, composer) = self.parked.remove(at);
+                    // Sent from a draft: it is out of Drafts, as is its count.
+                    if composer.draft_id.is_some()
+                        && let Some(id) = composer.listed_as.clone()
+                    {
+                        let account = composer.account.clone();
+                        self.show_draft_row(account.clone(), &id, false, cx);
+                        let account = account.unwrap_or_else(|| self.account_id.clone());
+                        if let Some(deleted) = self.hidden_drafts.get_mut(&(id, account)) {
+                            *deleted = true;
+                        }
+                    }
                 }
+                // A count asked for while it was on its way may still have its draft.
+                self.tally.touch(&job.account);
                 match serial {
                     // Its sending pill says it, if it's still there.
                     Some(_) if self.show_sent(cx) => {}
@@ -328,6 +396,9 @@ impl Nimbra {
                 }
                 if matches!(self.mailbox.base(), View::Sent | View::Drafts) {
                     self.refresh(cx);
+                } else {
+                    // Sent is listed again now, so it shows the message when it is opened.
+                    self.refresh_sent(job.account.clone(), cx);
                 }
                 cx.notify();
                 return;
@@ -343,6 +414,7 @@ impl Nimbra {
         let room = parked.is_some() && self.compose.is_none();
         if self.shown_signed_out(&error) {
             self.compose = None;
+            self.composer_gone(cx);
             self.fail(error, cx);
         } else if offline && !unsure && (shown || !room) {
             if let Some(at) = parked {
@@ -502,6 +574,7 @@ impl Nimbra {
             eprintln!("nimbra: the settings may not be saved");
         }
         let at_least = std::time::Instant::now() + Duration::from_secs(5);
+        self.close_kept(deadline.max(at_least));
         if !crate::store::flush(deadline.max(at_least)) {
             eprintln!("nimbra: some of the mail store may not be saved");
         }
@@ -525,8 +598,7 @@ impl Nimbra {
                 .iter()
                 .any(|job| !job.kept() && unkeepable(&job.account));
         let writing = self
-            .compose
-            .iter()
+            .composers()
             .chain(
                 self.parked
                     .iter()
@@ -574,7 +646,7 @@ impl Nimbra {
             .filter(|(kind, _)| *kind == Parked::Closing)
             .map(|(_, composer)| composer);
         let mut unfinished = Vec::new();
-        for composer in self.compose.iter().chain(closing) {
+        for composer in self.composers().chain(closing) {
             let at = match composer.after_save {
                 Some(After::Schedule(at)) => Some(at),
                 _ => None,
@@ -693,23 +765,24 @@ impl Nimbra {
         }
     }
 
-    /// The times offered by Send later (`scheduled::later_times`), with their labels.
-    pub(super) fn send_later_choices() -> Vec<(String, i64)> {
+    /// The times offered by Send later (`scheduled::later_times`): what each is, when that
+    /// is (as the Snooze menu shows its times), and the moment.
+    pub(super) fn send_later_choices() -> Vec<(String, String, i64)> {
         use crate::scheduled::Later;
+        use crate::when::{DAY_MONTH, TIME, WEEKDAY_TIME, local};
         crate::scheduled::later_times(chrono::Local::now())
             .into_iter()
             .map(|(kind, when)| {
-                let label = match kind {
-                    Later::InAnHour => format!("In an hour · {}", when.format("%H:%M")),
-                    Later::ThisEvening => "This evening · 18:00".into(),
-                    Later::TomorrowMorning => {
-                        format!("Tomorrow morning · {} 8:00", when.format("%a"))
-                    }
-                    Later::MondayMorning => {
-                        format!("Monday morning · {} 8:00", when.format("%b %-d"))
-                    }
+                let (label, hint) = match kind {
+                    Later::InAnHour => ("In an hour", local(when, TIME)),
+                    Later::ThisEvening => ("This evening", local(when, TIME)),
+                    Later::TomorrowMorning => ("Tomorrow morning", local(when, WEEKDAY_TIME)),
+                    Later::MondayMorning => (
+                        "Monday morning",
+                        format!("{}, {}", local(when, DAY_MONTH), local(when, TIME)),
+                    ),
                 };
-                (label, when.timestamp_millis())
+                (label.to_string(), hint, when.timestamp_millis())
             })
             .collect()
     }
@@ -745,6 +818,7 @@ impl Nimbra {
         let Some(mut composer) = self.compose.take() else {
             return;
         };
+        self.composer_gone(cx);
         composer.suggest = None;
         composer.after_save = Some(After::Schedule(at));
         let (serial, saving) = (composer.serial, composer.saving);
@@ -800,7 +874,14 @@ impl Nimbra {
         cx: &mut Context<Self>,
     ) {
         if added {
-            self.notice = Some(format!("Scheduled for {}.", long_date(at)).into());
+            let when = chrono::TimeZone::timestamp_millis_opt(&chrono::Local, at)
+                .single()
+                .map(|when| crate::when::soon(when, chrono::Local::now()))
+                .unwrap_or_else(|| long_date(at));
+            let text: SharedString = scheduled_notice(&when).into();
+            // With View, which opens Scheduled.
+            self.notice_action = Some((text.clone(), NoticeAction::ViewScheduled));
+            self.notice = Some(text);
         } else {
             self.tell(format!("“{subject}” was not scheduled. It is in Drafts."));
         }
@@ -812,7 +893,7 @@ impl Nimbra {
 
     /// Takes the send-later list as it now is in the store, read off the main thread, and
     /// then watches it if `watch`.
-    fn read_scheduled(&mut self, watch: bool, cx: &mut Context<Self>) {
+    pub(super) fn read_scheduled(&mut self, watch: bool, cx: &mut Context<Self>) {
         let Some(store) = self.store.clone() else {
             return;
         };
@@ -833,6 +914,7 @@ impl Nimbra {
                     if watch {
                         this.watch_schedule(cx);
                     }
+                    this.scheduled_changed(cx);
                     cx.notify();
                 }
             })
@@ -868,6 +950,14 @@ impl Nimbra {
         .detach();
     }
 
+    /// Whether a composer has this draft: open, or closed and still saving. A scheduled
+    /// draft being edited is not sent until its edits are saved (`composer_saved`).
+    fn editing_draft(&self, draft_id: &str) -> bool {
+        self.composers()
+            .chain(self.parked.iter().map(|(_, c)| c))
+            .any(|c| c.draft_id.as_deref() == Some(draft_id))
+    }
+
     fn send_due(&mut self, cx: &mut Context<Self>) {
         let (Some(store), Some(_)) = (self.store.clone(), &self.connection) else {
             return;
@@ -877,6 +967,7 @@ impl Nimbra {
             .scheduled
             .iter()
             .filter(|s| s.at_ms <= now && !self.sending_scheduled.contains(&s.draft_id))
+            .filter(|s| !self.editing_draft(&s.draft_id))
             .cloned()
             .collect();
         for item in due {
@@ -957,6 +1048,7 @@ impl Nimbra {
         if demo {
             // Sample data: nothing leaves this computer.
             self.compose = None;
+            self.composer_gone(cx);
             self.pending_focus = Some(self.focus.clone());
             self.notice = Some("Sample mode: the message was not sent anywhere.".into());
             cx.notify();
@@ -982,6 +1074,7 @@ impl Nimbra {
         let Some(mut composer) = self.compose.take() else {
             return;
         };
+        self.composer_gone(cx);
         self.sends.push(job.clone());
         cx.background_executor()
             .spawn(async move { job.keep_asking() })
@@ -1000,5 +1093,34 @@ impl Nimbra {
             self.finish_parked_later(serial, hold, cx);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scheduled_toast_says_to_keep_nimbra_open() {
+        let text = scheduled_notice("tomorrow at 9:00 AM");
+        assert_eq!(
+            text,
+            "Scheduled for tomorrow at 9:00 AM. Keep Nimbra open to send it."
+        );
+        assert!(!text.contains('—'));
+    }
+
+    #[test]
+    fn send_later_offers_its_times_ahead_in_order() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let times = Nimbra::send_later_choices();
+        let labels: Vec<_> = times.iter().map(|(label, _, _)| label.as_str()).collect();
+        assert!(labels.starts_with(&["In an hour"]), "{labels:?}");
+        assert!(
+            times
+                .iter()
+                .all(|(_, hint, at)| *at > now && !hint.is_empty())
+        );
+        assert!(times.windows(2).all(|w| w[0].2 <= w[1].2));
     }
 }

@@ -21,7 +21,7 @@ jobs:
         working-directory: desktop
     steps:
       # The mail engine (nimbra-core) comes from git at the tag in Cargo.toml.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: desktop
       # A Cargo.lock made with scripts/local-core.sh on points nimbra-core at ../core;

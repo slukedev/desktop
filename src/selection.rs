@@ -8,14 +8,37 @@ use std::ops::Range;
 
 use super::*;
 
+/// The open email's subject, over all of its messages.
+pub(super) const SUBJECT: usize = usize::MAX;
+
 /// Ids of the latest message's blocks start at 0; an earlier message's at (k + 1) * 1000.
-/// On screen the latest comes last.
+/// On screen the latest comes last, and the subject (`SUBJECT`) first.
 fn order(block: usize) -> usize {
-    if block < 1000 {
+    if block == SUBJECT {
+        0
+    } else if block < 1000 {
         1_000_000 + block
     } else {
         block
     }
+}
+
+/// The word around byte `offset` of `text` (letters, digits, and the marks inside a word
+/// such as an apostrophe), as a right-click picks it; empty on a space or punctuation.
+pub(super) fn word_at(text: &str, offset: usize) -> Range<usize> {
+    let offset = offset.min(text.len());
+    let in_word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'' || c == '’';
+    let start = text[..offset]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| in_word(*c))
+        .last()
+        .map_or(offset, |(i, _)| i);
+    let end = text[offset..]
+        .char_indices()
+        .find(|(_, c)| !in_word(*c))
+        .map_or(text.len(), |(i, _)| offset + i);
+    start..end
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,6 +230,83 @@ impl Nimbra {
         cx.notify();
     }
 
+    /// A right-click on a block's text, at `offset` of `text`: what was picked stays when
+    /// the click is on it, else the word under the pointer is picked, as macOS does. Then
+    /// the Copy menu opens there, when there is something to copy.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn copy_menu_at(
+        &mut self,
+        place: Place,
+        block: usize,
+        text: &str,
+        offset: usize,
+        at: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on_picked = self
+            .selection_in(&place)
+            .and_then(|s| s.in_block(block, text.len()))
+            .is_some_and(|range| !range.is_empty() && range.start <= offset && offset <= range.end);
+        if !on_picked {
+            let word = word_at(text, offset);
+            if word.is_empty() {
+                return;
+            }
+            self.select_range(place.clone(), block, word, cx);
+        }
+        self.menu_at = at;
+        self.menu_dismissed = None;
+        self.copy_from = Some((place, window.window_handle()));
+        self.toggle_menu(Menu::Copy, window, cx);
+        cx.notify();
+    }
+
+    /// Picks `range` of one block, as a double or triple click does (nothing on an empty
+    /// range, such as a double-click on a space).
+    pub(super) fn select_range(
+        &mut self,
+        place: Place,
+        block: usize,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        self.reader_selection = Some(ReaderSelection {
+            place,
+            anchor: Point {
+                block,
+                offset: range.start,
+            },
+            head: Point {
+                block,
+                offset: range.end,
+            },
+            dragging: false,
+        });
+        cx.notify();
+    }
+
+    /// Copy from the right-click menu: as ⌘C in the reader it was opened in.
+    pub(super) fn copy_picked(
+        &mut self,
+        place: Place,
+        window: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        match place {
+            Place::Main(_) => self.copy_reader_selection(cx),
+            // That window reads the app for its mail: after this update.
+            Place::Window(_) => cx.defer(move |cx| {
+                if let Some(handle) = window.downcast::<MessageWindow>() {
+                    handle.update(cx, |view, _, cx| view.copy(cx)).ok();
+                }
+            }),
+        }
+    }
+
     /// The mouse moved over a block's text while dragging.
     pub(super) fn select_to(&mut self, point: Point, cx: &mut Context<Self>) {
         if let Some(selection) = &mut self.reader_selection
@@ -280,9 +380,7 @@ impl Nimbra {
             self.copy_selection(&place, &mail, cx);
             return;
         }
-        if let Some(view) = &self.html_view {
-            view.copy();
-        }
+        self.mail_views.copy();
     }
 
     /// ⌘C where `place` shows `mail`: the selected text, a blank line between blocks.
@@ -290,14 +388,16 @@ impl Nimbra {
         let Some(selection) = self.selection_in(place) else {
             return;
         };
-        // Every block with its id, in the order they are on screen.
-        let mut blocks: Vec<(usize, &str)> = Vec::new();
+        // Every block with its id, in the order they are on screen: the subject first
+        // (as written, without the breaks `balance_title` puts in it; same offsets).
+        let subject = mail.shown_subject();
+        let mut blocks: Vec<(usize, &str)> = vec![(SUBJECT, subject.as_ref())];
         for (k, earlier) in mail.earlier.iter().enumerate() {
             for (i, block) in earlier.blocks.iter().enumerate() {
                 blocks.push(((k + 1) * 1000 + i, block.text.as_str()));
             }
         }
-        for (i, block) in mail.body.iter().enumerate() {
+        for (i, block) in self.latest_blocks(mail).iter().enumerate() {
             blocks.push((i, block.text.as_str()));
         }
         let parts: Vec<&str> = blocks
@@ -322,6 +422,40 @@ mod tests {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_right_click_picks_the_word_under_it() {
+        let text = "Q4 launch plan, it’s final";
+        assert_eq!(&text[word_at(text, 5)], "launch");
+        // At either edge of a word, and in one with an apostrophe.
+        assert_eq!(&text[word_at(text, 3)], "launch");
+        assert_eq!(&text[word_at(text, 9)], "launch");
+        assert_eq!(&text[word_at(text, 17)], "it’s");
+        // On punctuation between words: nothing.
+        assert_eq!(word_at(text, 15), 15..15);
+        assert_eq!(&text[word_at(text, 100)], "final");
+    }
+
+    #[test]
+    fn a_selection_from_the_subject_runs_into_the_messages() {
+        let selection = ReaderSelection {
+            place: Place::Window("t".into()),
+            // Dragged up from the latest message's first block into the subject.
+            anchor: Point {
+                block: 0,
+                offset: 5,
+            },
+            head: Point {
+                block: SUBJECT,
+                offset: 2,
+            },
+            dragging: false,
+        };
+        assert_eq!(selection.in_block(SUBJECT, 10), Some(2..10));
+        // An earlier message sits between them, whole.
+        assert_eq!(selection.in_block(1000, 8), Some(0..8));
+        assert_eq!(selection.in_block(0, 20), Some(0..5));
     }
 
     #[test]

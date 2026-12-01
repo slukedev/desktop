@@ -6,7 +6,7 @@
 <style>
 @font-face { font-family: Geist; font-weight: 400; src: url(data:font/ttf;base64,__REGULAR__); }
 @font-face { font-family: Geist; font-weight: 700; src: url(data:font/ttf;base64,__BOLD__); }
-:root { --bg: #16151c; --text: #eeeef2; --dim: #8c8a99; --accent: #8b7cff; --line: rgba(255,255,255,.12); --max: none; --pad: 14px; }
+:root { --bg: #16151c; --text: #eeeef2; --dim: #8c8a99; --accent: #8b7cff; --line: rgba(255,255,255,.12); --shadow: rgba(0,0,0,.45); --max: none; --pad: 14px; }
 html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); }
 body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased; }
 #wrap { box-sizing: border-box; max-width: var(--max); margin: 0 auto; padding: var(--pad) 20px 28px; }
@@ -36,7 +36,7 @@ body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -web
 #more { display: none; margin-top: 12px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--dim); font: inherit; line-height: 18px; cursor: pointer; }
 #quote { display: none; margin-top: 10px; padding-left: 14px; border-left: 2px solid var(--line); color: var(--dim); font-size: 14px; line-height: 22px; white-space: pre-wrap; overflow-wrap: break-word; }
 #quote.open { display: block; }
-#linkbar { position: fixed; display: none; gap: 6px; align-items: center; padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); box-shadow: 0 12px 32px -6px rgba(0,0,0,.45); }
+#linkbar { position: fixed; display: none; gap: 6px; align-items: center; padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); box-shadow: 0 14px 36px -6px var(--shadow); }
 #linkbar.open { display: flex; }
 #url { width: 280px; border: 0; outline: none; background: transparent; color: var(--text); font: 13px Geist, -apple-system, sans-serif; padding: 4px 6px; }
 </style>
@@ -65,6 +65,38 @@ body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -web
   let saved = null;
 
   const post = (message) => window.ipc.postMessage(JSON.stringify(message));
+
+  // The app's shortcuts the page runs itself, as the app writes keys ("cmd-shift-f"); the
+  // app sends the ones in effect (Settings › Shortcuts) with every load.
+  let keys = {
+    send: ['cmd-enter', 'ctrl-enter'], save: ['cmd-s', 'ctrl-s'],
+    full: ['cmd-shift-f', 'ctrl-shift-f'], bold: ['cmd-b', 'ctrl-b'],
+    italic: ['cmd-i', 'ctrl-i'], underline: ['cmd-u', 'ctrl-u'], link: ['cmd-k', 'ctrl-k'],
+    plain: ['cmd-shift-v', 'alt-cmd-shift-v', 'ctrl-shift-v'],
+  };
+  const NAMES = {
+    enter: 'enter', backspace: 'backspace', delete: 'delete', tab: 'tab', ' ': 'space',
+    arrowup: 'up', arrowdown: 'down', arrowleft: 'left', arrowright: 'right',
+    home: 'home', end: 'end', pageup: 'pageup', pagedown: 'pagedown',
+  };
+  // The key pressed, as the app names it: a letter or digit by its place on the keyboard
+  // (so ⇧7 is "7", not "&"), anything else by what it types.
+  const pressed = (event) => {
+    const code = event.code || '';
+    if (code.startsWith('Key')) return code.slice(3).toLowerCase();
+    if (code.startsWith('Digit')) return code.slice(5);
+    const key = event.key.toLowerCase();
+    return NAMES[key] || key;
+  };
+  const is = (event, name) => (keys[name] || []).some((spelled) => {
+    const parts = spelled.split('-');
+    let key = parts.pop();
+    if (key === '' && parts[parts.length - 1] === '') { parts.pop(); key = '-'; }
+    const has = (m) => parts.includes(m);
+    return event.metaKey === has('cmd') && event.ctrlKey === has('ctrl')
+      && event.altKey === has('alt') && event.shiftKey === has('shift')
+      && pressed(event) === key;
+  });
 
   // Only plain formatting survives, whatever is loaded or pasted: no styles, classes,
   // images, scripts, frames or forms. Links keep http, https and mailto targets only.
@@ -160,14 +192,50 @@ body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -web
   const ON = ['ArrowRight', 'ArrowDown'];
   const SCROLL = { Home: -Infinity, End: Infinity, PageUp: -0.9, PageDown: 0.9 };
 
+  // Where the link field opens under: the selection, or the cursor's line. A cursor on an
+  // empty line (a new message, before anything is typed) has no box of its own, so the
+  // line it is on stands in, one line tall: the field opens at the top of the message,
+  // not under the whole editor by the signature.
+  function caretLine(selection) {
+    const range = selection.rangeCount && editor.contains(selection.getRangeAt(0).startContainer)
+      ? selection.getRangeAt(0) : null;
+    const rect = range && range.getBoundingClientRect();
+    if (rect && (rect.width || rect.height)) return rect;
+    let line = editor;
+    if (range) {
+      const at = range.startContainer;
+      const child = at.nodeType === 1 ? at.childNodes[range.startOffset] : null;
+      // A line break has no box of its own worth using: the line it holds open does.
+      line = child && child.nodeType === 1 && child.nodeName !== 'BR'
+        ? child : (at.nodeType === 1 ? at : at.parentElement);
+    }
+    const box = line.getBoundingClientRect();
+    const style = getComputedStyle(line);
+    const height = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.5 || 22;
+    const top = box.top + (line === editor ? parseFloat(style.paddingTop) || 0 : 0);
+    return { left: box.left + (line === editor ? parseFloat(style.paddingLeft) || 0 : 0), top, bottom: top + height };
+  }
+
+  // Keeps the cursor a line clear of the bottom (and top) as you type. WebKit scrolls only
+  // once the cursor has left the view, and then centres it, so the page would jump half a
+  // screen every few lines; kept in view, it moves a line at a time instead.
+  function keepCaret() {
+    const selection = window.getSelection();
+    if (!selection.rangeCount || !editor.contains(selection.anchorNode)) return;
+    const rect = caretLine(selection);
+    const room = Math.max(rect.bottom - rect.top, 16);
+    const below = rect.bottom + room - window.innerHeight;
+    if (below > 0) window.scrollBy(0, below);
+    else if (rect.top - room < 0 && window.scrollY > 0) window.scrollBy(0, Math.max(rect.top - room, -window.scrollY));
+  }
+
   function openLink() {
     restore();
     const selection = window.getSelection();
     const anchor = selection.anchorNode && (selection.anchorNode.nodeType === 1
       ? selection.anchorNode : selection.anchorNode.parentElement).closest('a');
     url.value = anchor ? anchor.getAttribute('href') || '' : '';
-    let rect = selection.rangeCount ? selection.getRangeAt(0).getBoundingClientRect() : null;
-    if (!rect || (!rect.width && !rect.height)) rect = editor.getBoundingClientRect();
+    const rect = caretLine(selection);
     bar.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - 310)) + 'px';
     bar.style.top = Math.min(rect.bottom + 8, window.innerHeight - 50) + 'px';
     bar.classList.add('open');
@@ -264,6 +332,9 @@ body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -web
   });
 
   window.nimbra = {
+    keys(given) {
+      if (given && typeof given === 'object') keys = given;
+    },
     load(id, html, quoted, focus) {
       session = id;
       saved = null;
@@ -310,6 +381,13 @@ body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -web
         if (/^--[a-z]+$/.test(name)) document.documentElement.style.setProperty(name, String(value));
       }
     },
+    // The clipboard's text, from the app, pasted without any formatting (⇧⌘V, ⌥⇧⌘V).
+    insertPlain(text) {
+      restore();
+      document.execCommand('insertText', false, String(text));
+      changed();
+      state();
+    },
     exec(command) {
       if (command === 'link') return openLink();
       if (command === 'blockquote') {
@@ -340,6 +418,7 @@ body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -web
   });
   more.addEventListener('click', () => quote.classList.toggle('open'));
 
+  editor.addEventListener('input', keepCaret);
   editor.addEventListener('paste', (event) => {
     event.preventDefault();
     const html = event.clipboardData.getData('text/html');
@@ -366,14 +445,23 @@ body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -web
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
     const run = (command) => { event.preventDefault(); window.nimbra.exec(command); };
+    // Paste without formatting: ⇧⌘V, as on the web, and ⌥⇧⌘V, the Mac's Paste and Match
+    // Style, unless Settings › Shortcuts says otherwise. The page cannot read the clipboard
+    // by itself, so it asks the app for the text.
+    if (is(event, 'plain')) {
+      event.preventDefault();
+      post({ t: 'key', k: 'plain' });
+    }
     // The app's own shortcuts, while typing here.
-    if (mod && key === 'enter') { event.preventDefault(); post({ t: 'key', k: 'send' }); }
-    else if (mod && !event.shiftKey && key === 's') { event.preventDefault(); post({ t: 'key', k: 'save' }); }
-    else if (mod && event.shiftKey && key === 'f') { event.preventDefault(); post({ t: 'key', k: 'full' }); }
-    else if (mod && !event.shiftKey && key === 'b') run('bold');
-    else if (mod && !event.shiftKey && key === 'i') run('italic');
-    else if (mod && !event.shiftKey && key === 'u') run('underline');
-    else if (mod && !event.shiftKey && key === 'k') run('link');
+    else if (is(event, 'send')) { event.preventDefault(); post({ t: 'key', k: 'send' }); }
+    else if (is(event, 'later')) { event.preventDefault(); post({ t: 'key', k: 'later' }); }
+    else if (is(event, 'save')) { event.preventDefault(); post({ t: 'key', k: 'save' }); }
+    else if (is(event, 'attach')) { event.preventDefault(); post({ t: 'key', k: 'attach' }); }
+    else if (is(event, 'full')) { event.preventDefault(); post({ t: 'key', k: 'full' }); }
+    else if (is(event, 'bold')) run('bold');
+    else if (is(event, 'italic')) run('italic');
+    else if (is(event, 'underline')) run('underline');
+    else if (is(event, 'link')) run('link');
     else if (mod && event.shiftKey && key === '7') run('insertOrderedList');
     else if (mod && event.shiftKey && key === '8') run('insertUnorderedList');
     else if (mod && key === 'z') {
@@ -382,7 +470,14 @@ body { font: 15px/1.6 Geist, -apple-system, BlinkMacSystemFont, sans-serif; -web
       changed();
     } else if (event.key === 'Tab') {
       event.preventDefault();
-      if (document.queryCommandState('insertUnorderedList') || document.queryCommandState('insertOrderedList')) {
+      // In a list Tab nests the item and Shift-Tab takes a nested one back out. Anywhere
+      // else (a top-level item too) Shift-Tab goes back to the Subject field.
+      const list = document.queryCommandState('insertUnorderedList') || document.queryCommandState('insertOrderedList');
+      const at = window.getSelection().anchorNode;
+      // WebKit nests a list in its parent list (or in an item): either way, a list in a list.
+      const inner = at && (at.nodeType === 1 ? at : at.parentElement)?.closest('ul, ol');
+      const nested = !!inner?.parentElement?.closest('ul, ol');
+      if (list && (!event.shiftKey || nested)) {
         document.execCommand(event.shiftKey ? 'outdent' : 'indent');
         changed();
       } else if (event.shiftKey) {

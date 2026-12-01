@@ -28,7 +28,7 @@ You need, on the Mac you release from:
 4. **`~/.config/nimbra/build.env`** (mode 600, never in the repo):
 
    ```sh
-   NIMBRA_POSTHOG_KEY=phc_…        # the PostHog project key; release builds carry it (see the README's Telemetry)
+   NIMBRA_POSTHOG_KEY=phc_…        # the PostHog project key; release builds carry it (see Telemetry in docs/privacy.md)
    NIMBRA_NOTARY_PROFILE=nimbra    # the notarytool profile above (default: nimbra)
    ```
 
@@ -46,7 +46,8 @@ pushed until the notarized disk image exists, so a failed run leaves nothing hal
 3. **Version.** Sets it in `Cargo.toml` and `Cargo.lock`.
 4. **App.** Builds `Nimbra.app` (`scripts/bundle-macos.sh`) with the PostHog key, signs it for distribution
    (hardened runtime, secure timestamp: `scripts/sign-macos.sh`), and notarizes and staples it
-   (`scripts/notarize-macos.sh`).
+   (`scripts/notarize-macos.sh`). Export `NIMBRA_PROVISIONING_PROFILE` first to ship notifications that show the
+   sender in place of the app's icon ([Developing](development.md#building)).
 5. **Disk image.** Packs `dist/Nimbra-<version>.dmg` (`scripts/dmg-macos.sh`): it opens on the Inbox zero sky
    (`assets/dmg/background.png` and `@2x`), with Nimbra and an Applications shortcut either side of an arrow. Then it
    signs, notarizes and staples it too, and checks both with Gatekeeper. The window's layout is in
@@ -116,7 +117,11 @@ section with `### New` and `### Fixed`.
 - One line per change, in user words: what a person notices, not what the code does.
   "Snoozed threads show when they come back", not "add snooze_chip to list.rs".
 - Lead with the change in bold when it matters most: `- **Block senders.** Their mail goes straight to Blocked.`
-- Add the issue or pull request number and thank contributors: `(#42, thanks @someone)`.
+- Add the issue or pull request number where it helps: `(#42)`.
+- Credit contributors. When a merged pull request's author is anyone other than the owner (`luangjokaj`), its line
+  ends with a thanks linking their GitHub profile, by their login: `Thanks, [slukedev](https://github.com/slukedev).`
+  `gh pr view <number> --json author` shows the author. The credit stays when the release turns Unreleased into a
+  version.
 - Leave out internal changes (refactors, CI, docs) and fixes for bugs that never shipped.
 
 The draft from commits is a starting point. Rewrite its lines the way you'd tell a friend what changed.

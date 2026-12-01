@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds target/bundle/Nimbra.app: the release binary plus the Icon Composer icon.
+# Builds target/bundle/Nimbra.app: the release binary plus the Icon Composer icon, the
+# alternate icons and the Dock tile plug-in.
 # Needs Xcode 26 or newer for `actool` support of .icon files.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -48,6 +49,32 @@ cp target/release/nimbra "$APP/Contents/MacOS/nimbra"
 cp assets/sounds/mail.caf "$APP/Contents/Resources/mail.caf"
 cp assets/sounds/welcome.caf "$APP/Contents/Resources/welcome.caf"
 
+# The alternate app icons (Settings › Appearance › App Icon), and the Dock tile plug-in
+# that keeps the picked one on the Dock while Nimbra is closed (macos/DockTile).
+mkdir -p "$APP/Contents/Resources/AppIcons"
+cp assets/app-icons/*.png "$APP/Contents/Resources/AppIcons/"
+PLUGIN="$APP/Contents/PlugIns/NimbraDockTile.docktileplugin"
+mkdir -p "$PLUGIN/Contents/MacOS"
+xcrun clang -fobjc-arc -fmodules -bundle -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 \
+  -framework AppKit -O2 -Wall -Werror \
+  -o "$PLUGIN/Contents/MacOS/NimbraDockTile" macos/DockTile/NimbraDockTile.m
+cat > "$PLUGIN/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.riangle.nimbra.docktile</string>
+  <key>CFBundleName</key><string>NimbraDockTile</string>
+  <key>CFBundleExecutable</key><string>NimbraDockTile</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>NSPrincipalClass</key><string>NimbraDockTile</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+</dict>
+</plist>
+PLIST
+
 # Compile the layered icon into Assets.car (for macOS 26+) and AppIcon.icns (fallback).
 xcrun actool assets/AppIcon.icon \
   --compile "$APP/Contents/Resources" \
@@ -75,8 +102,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSDockTilePlugIn</key><string>NimbraDockTile.docktileplugin</string>
   <key>NSHumanReadableCopyright</key><string>© 2026 Luan Gjokaj</string>
   <key>LSFileQuarantineEnabled</key><true/>
+  <key>NSUserActivityTypes</key><array><string>INSendMessageIntent</string></array>
+  <key>NSContactsUsageDescription</key><string>Nimbra reads your contacts on this Mac to suggest addresses, find people in search and show their photos. Your contacts stay on this Mac and are never sent anywhere.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

@@ -1,6 +1,7 @@
 //! The sidebar: accounts, mailboxes and labels, the window controls above it, folding its
 //! sections, and showing, hiding and floating it.
 
+use super::drag_threads::{self, DraggedThreads};
 use super::*;
 
 impl Nimbra {
@@ -173,6 +174,7 @@ impl Nimbra {
             order: &self.settings.sidebar_order,
             hidden: &self.settings.sidebar_hidden,
             revealing: &self.revealing,
+            scheduled: self.waiting_count() > 0,
         }
     }
 
@@ -262,7 +264,6 @@ impl Nimbra {
     pub(super) fn focus_sidebar(&mut self, cx: &mut Context<Self>) {
         if self.pane == Pane::Sidebar
             || self.window_covered()
-            || self.shortcuts
             || matches!(self.status, Status::SignedOut | Status::SigningIn)
         {
             return;
@@ -460,13 +461,12 @@ impl Nimbra {
         }))
     }
 
-    /// Sidebar toggle, back, forward and reload, sitting beside the traffic lights.
-    /// Drawn above the panes so it stays put when the sidebar is hidden.
+    /// Sidebar toggle, back and forward, sitting beside the traffic lights (reload is at
+    /// the sidebar's other end, `reload_control`). Drawn above the panes.
     pub(super) fn window_controls(
         &self,
         t: &Theme,
         x: f32,
-        list_shown: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover = t.hover;
@@ -496,7 +496,11 @@ impl Nimbra {
                     .press(t)
                     // Highlighted while the sidebar is hidden, like the list button.
                     .when(!self.sidebar_open, |d| d.bg(t.selected))
-                    .tooltip(tip(t.dark, "Show or hide sidebar", "⌘B"))
+                    .tooltip(tip(
+                        t.dark,
+                        "Show or hide sidebar",
+                        crate::shortcuts::label("toggle-sidebar"),
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
             .child(div().w(dp(6.)))
@@ -504,17 +508,33 @@ impl Nimbra {
                 control("back", self.can_go_back())
                     .id("go-back")
                     .press(t)
-                    .tooltip(tip(t.dark, "Back", "⌘["))
+                    .tooltip(tip(t.dark, "Back", crate::shortcuts::label("back")))
                     .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
             )
             .child(
                 control("next", self.can_go_forward())
                     .id("go-forward")
                     .press(t)
-                    .tooltip(tip(t.dark, "Forward", "⌘]"))
+                    .tooltip(tip(t.dark, "Forward", crate::shortcuts::label("forward")))
                     .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))),
             )
-            .child(div().w(dp(6.)))
+    }
+
+    /// Check for mail, in the top bar's row but on its own: its right edge is the search
+    /// field's, so it moves with the sidebar (`x` is the sidebar's left edge).
+    pub(super) fn reload_control(
+        &self,
+        t: &Theme,
+        x: f32,
+        list_shown: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover = t.hover;
+        div()
+            .absolute()
+            .top(dp(25. / crate::ui::zoom() - 14.))
+            // The sidebar's content is 12 in from its right border (1).
+            .left(dp(x + self.side_w() - 1. - 12. - 28.))
             .child(
                 div()
                     .id("reload")
@@ -525,7 +545,7 @@ impl Nimbra {
                         } else {
                             SharedString::from("Check for mail")
                         },
-                        "⌘R",
+                        crate::shortcuts::label("reload"),
                     ))
                     .relative()
                     .flex()
@@ -729,7 +749,9 @@ impl Nimbra {
                                     cx,
                                 )),
                         )
-                        .children(count.map(|n| count_pill(t, n, shown)))
+                        // As every other row's count (All inboxes, the mailboxes): the
+                        // number alone, ending where theirs do.
+                        .children(count.map(|n| mono(n, if shown { t.violet } else { t.text3 })))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if id == this.account_id {
                                 this.select_mailbox(View::Inbox, cx);
@@ -760,7 +782,15 @@ impl Nimbra {
                                 let id = dragged.id.clone();
                                 this.move_account(&id, i, cx);
                             }),
-                        );
+                        )
+                        // Its own conversations dropped here go back to its inbox.
+                        .drag_over::<DraggedThreads>(move |style, _, _, _| style.bg(hover))
+                        .on_drop(cx.listener({
+                            let account = account.id.clone();
+                            move |this, dragged: &DraggedThreads, window, cx| {
+                                this.drop_threads(dragged, View::Inbox, Some(&account), window, cx);
+                            }
+                        }));
                     let row = self
                         .cursor_on(
                             row,
@@ -857,12 +887,14 @@ impl Nimbra {
                 View::Important => ("pulse", None),
                 View::Snoozed => ("clock", fake("3")),
                 View::Reminders => ("bell", fake("2")),
+                View::Scheduled => (
+                    "clock-arrow-up",
+                    crate::scheduled_box::count(self.waiting(false).len()),
+                ),
                 View::Drafts => ("draft", if demo { fake("1") } else { drafts.clone() }),
                 View::Sent => ("send", None),
-                View::Done => (
-                    "done",
-                    (!self.history.is_empty()).then(|| self.history.len().to_string()),
-                ),
+                // Done is done: nothing there waits for you, so no count.
+                View::Done => ("done", None),
                 View::AllMail => ("archive", None),
                 View::Spam => ("ban", None),
                 View::Trash => ("trash", None),
@@ -870,7 +902,13 @@ impl Nimbra {
             }
         };
         let look = |view: View| -> (&'static str, Option<String>) {
-            // Every account's: summed over the accounts (Done is this Mac's, as it is).
+            // Every account's: summed over the accounts (Done has none).
+            if view.base() == View::Scheduled {
+                return (
+                    "clock-arrow-up",
+                    crate::scheduled_box::count(self.waiting(view.is_every()).len()),
+                );
+            }
             if view.is_every() && view.base() != View::Done {
                 let (icon_name, _) = look_own(view.base());
                 return (icon_name, self.every_count(view));
@@ -937,7 +975,7 @@ impl Nimbra {
             .pb(dp(10.))
             .child(
                 div()
-                    .h(dp(SIDEBAR_CLEAR))
+                    .h(dp(search_clear()))
                     .flex_none()
                     .on_mouse_down(MouseButton::Left, drag_or_zoom),
             )
@@ -957,7 +995,9 @@ impl Nimbra {
                     .id("jump")
                     .cursor(gpui::CursorStyle::IBeam)
                     .on_click(cx.listener(|this, _, _, cx| this.focus_search(cx)))
-                    .when(self.mailbox == View::Search, |d| d.border_color(t.mint))
+                    .when(self.mailbox.base() == View::Search, |d| {
+                        d.border_color(t.mint)
+                    })
                     .when(cursor == Some(SidebarRow::Search), |d| {
                         d.border_color(t.mint).relative().child(reveal(
                             self.sidebar_scroll.clone(),
@@ -985,7 +1025,10 @@ impl Nimbra {
                     )
                     // A search is on: ✕ ends it (back to where it started), in place of /.
                     .child(if self.query.is_empty() {
-                        kbd(t, "/").into_any_element()
+                        let key = crate::shortcuts::label("focus-search");
+                        div()
+                            .when(!key.is_empty(), |d| d.child(kbd(t, &key)))
+                            .into_any_element()
                     } else {
                         let hover = t.hover;
                         div()
@@ -1021,6 +1064,14 @@ impl Nimbra {
                     .mt(dp(SEARCH_GAP))
                     .id("all-inboxes")
                     .press(t)
+                    // Conversations dropped here go back to their inboxes.
+                    .drag_over::<DraggedThreads>({
+                        let hover = t.hover;
+                        move |style, _, _, _| style.bg(hover)
+                    })
+                    .on_drop(cx.listener(|this, dragged: &DraggedThreads, window, cx| {
+                        this.drop_threads(dragged, View::ALL_INBOXES, None, window, cx);
+                    }))
                     .on_click(
                         cx.listener(|this, _, _, cx| this.select_mailbox(View::ALL_INBOXES, cx)),
                     )
@@ -1156,18 +1207,22 @@ impl Nimbra {
                     )
                     .id(("mailbox", view_key(view)))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_mailbox(view, cx)))
-                    // Right-click: rename or delete the label.
-                    .when(own, |row| {
-                        row.on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                                this.menu_at =
-                                    (from_screen(event.position.x), from_screen(event.position.y));
-                                this.menu_dismissed = None;
-                                this.toggle_menu(Menu::Label(index), window, cx);
-                            }),
-                        )
-                    })
+                    // Right-click: rename or delete the label; under All inboxes, delete it
+                    // from the accounts picked.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            this.menu_at =
+                                (from_screen(event.position.x), from_screen(event.position.y));
+                            this.menu_dismissed = None;
+                            let menu = if own {
+                                Menu::Label(index)
+                            } else {
+                                Menu::EveryLabel(index)
+                            };
+                            this.toggle_menu(menu, window, cx);
+                        }),
+                    )
                     .press(t);
                     let row = draggable(
                         row,
@@ -1230,6 +1285,67 @@ impl Nimbra {
                         .child("Restart"),
                 )
         });
+        // The first run after an update: one click reads what is new, or the X dismisses it.
+        let updated = self.just_updated.clone().map(|version| {
+            let (hover, close_hover) = (t.selected, t.hover);
+            div()
+                .id("just-updated")
+                .flex()
+                .items_center()
+                .gap(dp(8.))
+                .mb(dp(6.))
+                .pl(dp(10.))
+                // The X lines up with the Settings row's gear below (centred 21pt in).
+                .pr(dp(9.))
+                .py(dp(7.))
+                .rounded(dp(10.))
+                .bg(t.hover)
+                .border_1()
+                .border_color(t.border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .tooltip(tip(t.dark, "Open the release notes", ""))
+                .on_click(cx.listener(|this, _, _, cx| this.read_release_notes(cx)))
+                .child(div().flex_none().size(dp(7.)).rounded_full().bg(t.violet))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(dp(0.))
+                        .child(
+                            div()
+                                .truncate()
+                                .child(meta(format!("Nimbra {version} just updated"), t.text2)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(dp(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child("Read the changelog"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("just-updated-dismiss")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(dp(22.))
+                        .rounded(dp(6.))
+                        .hover(move |s| s.bg(close_hover))
+                        .press(t)
+                        .child(icon("x", 13., t.text3))
+                        .tooltip(tip(t.dark, "Dismiss", ""))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.dismiss_release_notes(cx);
+                        })),
+                )
+        });
+        // The account's name and address beside the avatar and the gear (see the row below).
+        let text_w = (self.side_w() - 2. * 12. - 2. * 6. - 28. - 2. * 10. - 30. - 1.).max(24.);
         // Settings stays at the bottom, whatever is scrolled above it.
         let footer = div()
             .flex_none()
@@ -1238,6 +1354,7 @@ impl Nimbra {
             .border_t_1()
             .border_color(t.border_strong)
             .children(update)
+            .children(updated)
             // The whole row opens Settings: the profile, its name and the gear. Light and
             // dark live in Settings › Appearance (and ⌘⇧L), not here.
             .child({
@@ -1311,23 +1428,33 @@ impl Nimbra {
                                         .overflow_hidden()
                                         .child("Settings"),
                                 )
-                                .child(meta(
-                                    match (demo, self.settings.accounts.len()) {
-                                        (true, _) => "Work · 3 accounts".to_string(),
-                                        // The one account's address: nothing else here shows it.
-                                        (false, 0 | 1) if !self.account.is_empty() => {
-                                            short(&self.account, 22).to_string()
-                                        }
-                                        (false, 0 | 1) => "Gmail".to_string(),
-                                        // Several: the default account's address.
-                                        (false, n) => self
-                                            .settings
-                                            .default_email()
-                                            .map(|e| short(e, 22).to_string())
-                                            .unwrap_or_else(|| format!("{n} accounts")),
-                                    },
-                                    t.text3,
-                                )),
+                                // One line: an address too long for the sidebar ends in "…".
+                                // GPUI truncates at a width it knows when it lays the text out:
+                                // the sidebar's, less the footer's and the row's padding (12 and
+                                // 6 a side), the avatar (28), the two gaps (10) and the gear (30).
+                                .child(
+                                    div().w(dp(text_w)).child(
+                                        meta(
+                                            match (demo, self.settings.accounts.len()) {
+                                                (true, _) => "Work · 3 accounts".to_string(),
+                                                // The one account's address: nothing else here shows it.
+                                                (false, 0 | 1) if !self.account.is_empty() => {
+                                                    short(&self.account, 22).to_string()
+                                                }
+                                                (false, 0 | 1) => "Gmail".to_string(),
+                                                // Several: the default account's address.
+                                                (false, n) => self
+                                                    .settings
+                                                    .default_email()
+                                                    .map(|e| short(e, 22).to_string())
+                                                    .unwrap_or_else(|| format!("{n} accounts")),
+                                            },
+                                            t.text3,
+                                        )
+                                        .min_w(dp(0.))
+                                        .truncate(),
+                                    ),
+                                ),
                         ),
                 )
                 .child(
@@ -1398,8 +1525,14 @@ pub(super) const SEARCH_GAP: f32 = 10.;
 /// the buttons or outside the floating panel's round corners.
 pub(super) const SIDEBAR_TOP: f32 = 40.;
 
-/// The room from there to the search field.
+/// The room kept clear over the search field when the sidebar scrolls to a row.
 pub(super) const SIDEBAR_CLEAR: f32 = 12.;
+
+/// The room from `SIDEBAR_TOP` to the search field: its top edge is on the line under the
+/// toolbars to its right (whose height does not zoom, while the sidebar does).
+fn search_clear() -> f32 {
+    (crate::ui::top_bar() - 1. / crate::ui::zoom() - SIDEBAR_TOP).max(0.)
+}
 
 /// Below that row, where what scrolls up fades out.
 pub(super) const SIDEBAR_FADE: f32 = 28.;
@@ -1407,7 +1540,7 @@ pub(super) const SIDEBAR_FADE: f32 = 28.;
 /// The gap around the sidebar while it floats over the content.
 pub(super) const FLOAT_INSET: f32 = 6.;
 
-/// Its corners then. The hole it cuts in the email's web view is rounded the same.
+/// Its corners then.
 pub(super) const FLOAT_RADIUS: f32 = 18.;
 
 /// Where the sidebar is drawn: its left edge, and its gap from the window's top and bottom
@@ -1518,11 +1651,18 @@ fn draggable(
         value
             .downcast_ref::<DraggedView>()
             .is_some_and(|d| d.section == section)
+            || (value.is::<DraggedThreads>() && drag_threads::accepts(onto))
     })
     .drag_over::<DraggedView>(move |style, _, _, _| style.bg(hover))
+    .drag_over::<DraggedThreads>(move |style, _, _, _| style.bg(hover))
     .on_drop(cx.listener(move |this, dragged: &DraggedView, _, cx| {
         this.move_in_sidebar(section, dragged.view, onto, cx);
     }))
+    .on_drop(
+        cx.listener(move |this, dragged: &DraggedThreads, window, cx| {
+            this.drop_threads(dragged, onto, None, window, cx);
+        }),
+    )
 }
 
 pub(super) fn view_key_for_section(key: &str) -> usize {
@@ -1560,7 +1700,7 @@ pub(super) fn nav(
         .child(icon(
             name,
             16.,
-            tint.unwrap_or(if selected { t.text } else { t.text2 }),
+            tint.unwrap_or(if selected { t.violet } else { t.text2 }),
         ))
         .child(
             div()
@@ -1568,8 +1708,8 @@ pub(super) fn nav(
                 .text_color(if selected { t.text } else { t.text2 })
                 .child(label.to_string()),
         )
-        // Not violet, nor is the icon: on glass over a bright desktop it cannot be seen.
-        .children(count.map(|n| mono(n, if selected { t.text } else { t.text3 })))
+        // The open one's icon and count in the accent, on its tint (the Figma kit's NavItem).
+        .children(count.map(|n| mono(n, if selected { t.violet } else { t.text3 })))
 }
 
 /// Laid over a row: once `armed`, scrolls `handle` so the row is in view, at least `top`
@@ -1607,47 +1747,46 @@ pub(super) fn reveal(
 
 /// What is behind the sidebar's open row.
 pub(super) fn active_pill(t: &Theme) -> impl IntoElement {
-    crate::erase::glass(NAV_RADIUS, t.sidebar, t.glass, t.glass_opacity)
+    // The accent's tint (Figma's `surface/selected`) at the sidebar's own see-through, so
+    // the desktop's blur still shows behind it.
+    crate::erase::glass(NAV_RADIUS, t.sidebar, t.selected, t.sidebar.a)
 }
 
 /// An account row's unread count, on a small pill.
-fn count_pill(t: &Theme, count: String, shown: bool) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .h(dp(18.))
-        .px(dp(COUNT_PAD))
-        .rounded_full()
-        .bg(if shown { t.selected } else { t.hover })
-        .child(meta(count, if shown { t.text } else { t.text2 }))
-}
-
-/// Space each side of a count on its pill.
-const COUNT_PAD: f32 = 6.;
-
 /// The room an account row has for its address: the sidebar, less its padding, the
-/// avatar, the gaps and the count's pill.
+/// avatar, the gaps and the count.
 fn label_room(sidebar: f32, count: Option<&str>, cx: &App) -> f32 {
-    let pill = count.map_or(0., |n| {
-        text_width(n, 12., crate::theme::SANS, cx) + 2. * COUNT_PAD + 10.
-    });
-    sidebar - 2. * 12. - 2. * 10. - 18. - 10. - pill
+    let count = count.map_or(0., |n| text_width(n, 11., crate::theme::MONO, cx) + 10.);
+    sidebar - 2. * 12. - 2. * 10. - 18. - 10. - count
 }
 
 /// The text, cut with "…" so that it fits `room` (13 pt, the sidebar's size).
-fn fit(text: &str, room: f32, cx: &App) -> String {
-    let width = |s: &str| text_width(s, 13., crate::theme::SANS, cx);
+pub(super) fn fit(text: &str, room: f32, cx: &App) -> String {
+    fit_at(text, room, 13., cx)
+}
+
+/// `text` on one line in `room` points at `size`: whole when it fits, else cut at a
+/// character and ended with "…". The cut is found by halving, so a long preview is
+/// measured a few times rather than once per character.
+pub(super) fn fit_at(text: &str, room: f32, size: f32, cx: &App) -> String {
+    let width = |s: &str| text_width(s, size, crate::theme::SANS, cx);
     if width(text) <= room {
         return text.to_string();
     }
-    let mut cut: Vec<char> = text.chars().collect();
-    while !cut.is_empty() {
-        cut.pop();
-        let shown = format!("{}…", cut.iter().collect::<String>().trim_end());
-        if width(&shown) <= room {
-            return shown;
+    let chars: Vec<char> = text.chars().collect();
+    let shown = |n: usize| format!("{}…", chars[..n].iter().collect::<String>().trim_end());
+    // The most characters that still fit with the ellipsis: `lo` fits, `hi` does not.
+    let (mut lo, mut hi) = (0, chars.len());
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if width(&shown(mid)) <= room {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-    "…".to_string()
+    if lo == 0 && width(&shown(0)) > room {
+        return "…".to_string();
+    }
+    shown(lo)
 }

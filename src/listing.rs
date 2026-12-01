@@ -2,7 +2,7 @@
 //! afterwards. This works out where everything kept by position (the open thread, the picked
 //! rows, the undo history) is in the new list.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// The new list, and where the old one's rows are in it.
@@ -54,6 +54,30 @@ pub fn relist<T: Clone, K: Hash + Eq>(
         list: fresh,
         moved,
         back,
+    }
+}
+
+/// Puts rows that came late (an account that answered a search after the others) into
+/// `list`, newest first, each just after the last row as new as it (so a row kept at the top
+/// out of date order stays there). Rows already listed (by `key`) are left out, and the
+/// rows there keep their order.
+pub fn insert_by_date<T, K: Hash + Eq>(
+    list: &mut Vec<T>,
+    late: Vec<T>,
+    key: impl Fn(&T) -> K,
+    at: impl Fn(&T) -> i64,
+) {
+    let mut listed: HashSet<K> = list.iter().map(&key).collect();
+    for row in late {
+        if !listed.insert(key(&row)) {
+            continue;
+        }
+        let when = at(&row);
+        let place = list
+            .iter()
+            .rposition(|r| at(r) >= when)
+            .map_or(0, |k| k + 1);
+        list.insert(place, row);
     }
 }
 
@@ -120,6 +144,40 @@ mod tests {
         let now = relisted(&OLD, &[("c", 9), ("a", 4), ("b", 3), ("d", 1)], &[0, 2]);
         assert_eq!(now.back, [1]);
         assert_eq!(now.moved[2], Some(0));
+    }
+
+    fn inserted(list: &[Row], late: &[Row]) -> Vec<Row> {
+        let mut list = list.to_vec();
+        insert_by_date(&mut list, late.to_vec(), |r| r.0, |r| r.1);
+        list
+    }
+
+    #[test]
+    fn late_rows_go_in_at_their_dates() {
+        let late = [("n", 9), ("m", 3), ("z", 0)];
+        assert_eq!(
+            inserted(&OLD, &late),
+            [
+                ("n", 9),
+                ("a", 4),
+                ("b", 3),
+                ("m", 3),
+                ("c", 2),
+                ("d", 1),
+                ("z", 0)
+            ]
+        );
+        assert_eq!(inserted(&[], &[("b", 3), ("a", 4)]), [("a", 4), ("b", 3)]);
+    }
+
+    #[test]
+    fn a_late_row_already_listed_is_left_out_and_the_list_keeps_its_order() {
+        // Kept at the top though older (a result opened from the search panel).
+        let list = [("x", 1), ("a", 4), ("b", 3)];
+        assert_eq!(
+            inserted(&list, &[("x", 1), ("a", 5), ("c", 2), ("c", 2)]),
+            [("x", 1), ("a", 4), ("b", 3), ("c", 2)]
+        );
     }
 
     #[test]

@@ -26,9 +26,19 @@ pub(super) struct SuggestPopup {
     /// The window the composer is in, to give the keyboard back to after a click.
     composer_window: AnyWindowHandle,
     people: Vec<mail::Person>,
+    /// Each one's picture, as the app last knew it.
+    faces: Vec<super::pictures::Shown>,
     selected: usize,
     dark: bool,
 }
+
+/// The address suggestions' window as shown: where it was put, its rows and its display.
+pub(super) type Shown = (
+    gpui::WindowHandle<SuggestPopup>,
+    (f64, f64),
+    usize,
+    Option<gpui::DisplayId>,
+);
 
 impl Nimbra {
     /// Puts the suggestions where the field's anchor was drawn: `at` is the anchor's top
@@ -50,6 +60,10 @@ impl Nimbra {
             self.close_suggestions(cx);
             return;
         };
+        let faces: Vec<super::pictures::Shown> = people
+            .iter()
+            .map(|p| self.picture(&p.address, mail::Authenticity::Unknown))
+            .collect();
         let rows = people.len();
         let dark = self.dark;
         // `at` is on the screen already; the margins are design points.
@@ -61,11 +75,25 @@ impl Nimbra {
             to_screen(rows as f32 * ROW + CHROME + 2. * MENU_MARGIN),
         );
         // Already showing: given the rows, and moved or resized when that changed.
-        if let Some((handle, placed, placed_rows)) = self.suggest_window {
+        // On the display it goes to, so it is drawn at that display's scale: one moving to
+        // another display is opened there again.
+        let display_id = crate::popup::display_at(at, cx);
+        if let Some((handle, _, _, shown_on)) = self.suggest_window
+            && shown_on != display_id
+        {
+            self.suggest_window = None;
+            remove_popup(handle, cx);
+        }
+        if let Some((handle, placed, placed_rows, _)) = self.suggest_window {
             let kept = handle
                 .update(cx, |popup, window, cx| {
-                    if popup.people != people || popup.selected != selected || popup.dark != dark {
+                    if popup.people != people
+                        || !super::pictures::all_same(&popup.faces, &faces)
+                        || popup.selected != selected
+                        || popup.dark != dark
+                    {
                         popup.people = people.clone();
+                        popup.faces = faces.clone();
                         popup.selected = selected;
                         popup.dark = dark;
                         cx.notify();
@@ -80,7 +108,7 @@ impl Nimbra {
                 })
                 .is_ok();
             if kept {
-                self.suggest_window = Some((handle, corner, rows));
+                self.suggest_window = Some((handle, corner, rows, display_id));
                 return;
             }
             self.suggest_window = None;
@@ -94,6 +122,8 @@ impl Nimbra {
                 ))),
                 titlebar: None,
                 kind: gpui::WindowKind::PopUp,
+                // On the display it goes to, so it is drawn at that display's scale.
+                display_id,
                 focus: false,
                 is_movable: false,
                 is_resizable: false,
@@ -149,6 +179,7 @@ impl Nimbra {
                         owner,
                         composer_window,
                         people,
+                        faces,
                         selected,
                         dark,
                     }
@@ -156,26 +187,47 @@ impl Nimbra {
             },
         );
         if let Ok(handle) = opened {
-            self.suggest_window = Some((handle, corner, rows));
+            self.suggest_window = Some((handle, corner, rows, display_id));
         }
     }
 
     pub(super) fn close_suggestions(&mut self, cx: &mut Context<Self>) {
-        if let Some((handle, _, _)) = self.suggest_window.take() {
+        if let Some((handle, _, _, _)) = self.suggest_window.take() {
             remove_popup(handle, cx);
         }
     }
 
     /// Closes the suggestions window once the composer no longer suggests anything (the
-    /// anchor that places it is then not drawn).
+    /// anchor that places it is then not drawn), and gives it the pictures known now.
     pub(super) fn sync_suggestions(&mut self, cx: &mut Context<Self>) {
-        let suggesting = self
-            .compose
-            .as_ref()
-            .is_some_and(|c| c.suggest.as_ref().is_some_and(|s| !s.people.is_empty()));
+        // Never over "Save this draft?": that sheet covers the composer.
+        let suggesting = !self.compose_ask
+            && self
+                .compose
+                .as_ref()
+                .is_some_and(|c| c.suggest.as_ref().is_some_and(|s| !s.people.is_empty()));
         if !suggesting {
             self.close_suggestions(cx);
+            return;
         }
+        let Some((handle, _, _, _)) = self.suggest_window else {
+            return;
+        };
+        let Ok(people) = handle.read_with(cx, |popup, _| popup.people.clone()) else {
+            return;
+        };
+        let faces: Vec<super::pictures::Shown> = people
+            .iter()
+            .map(|p| self.picture(&p.address, mail::Authenticity::Unknown))
+            .collect();
+        handle
+            .update(cx, |popup, _, cx| {
+                if !super::pictures::all_same(&popup.faces, &faces) {
+                    popup.faces = faces;
+                    cx.notify();
+                }
+            })
+            .ok();
     }
 }
 
@@ -206,7 +258,8 @@ impl Render for SuggestPopup {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .when(i == selected, |d| d.bg(t.hover))
-                .child(avatar(
+                .child(super::pictures::face_of(
+                    self.faces.get(i).cloned().flatten(),
                     crate::data::tone_for(p.label()),
                     &crate::data::initials(p.label()),
                     24.,

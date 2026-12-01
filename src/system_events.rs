@@ -72,6 +72,9 @@ pub fn install(cx: &mut App) {
     cx.on_action(|_: &Compose, cx| {
         on_main(cx, |n, cx| n.open_compose_from(ComposeKind::New, None, cx))
     });
+    cx.on_action(|_: &MenuCompose, cx| {
+        on_main(cx, |n, cx| n.open_compose_from(ComposeKind::New, None, cx))
+    });
     cx.on_action(|_: &DockInbox, cx| on_main(cx, |n, cx| n.go_to(View::Inbox, cx)));
     cx.on_action(|_: &DockStarred, cx| on_main(cx, |n, cx| n.go_to(View::Starred, cx)));
     cx.on_action(|_: &DockSnoozed, cx| on_main(cx, |n, cx| n.go_to(View::Snoozed, cx)));
@@ -83,6 +86,7 @@ pub fn install(cx: &mut App) {
         }
     };
     cx.on_action(move |_: &ToggleTheme, cx| with_main(cx, Nimbra::toggle_theme));
+    cx.on_action(move |_: &MenuToggleTheme, cx| with_main(cx, Nimbra::toggle_theme));
     cx.on_action(move |_: &ZoomIn, cx| with_main(cx, |n, cx| n.step_zoom(1, cx)));
     cx.on_action(move |_: &ZoomOut, cx| with_main(cx, |n, cx| n.step_zoom(-1, cx)));
     cx.on_action(move |_: &ActualSize, cx| with_main(cx, |n, cx| n.set_interface_zoom(100, cx)));
@@ -124,11 +128,7 @@ impl Nimbra {
             targets,
             undo: self.can_undo(),
             original: open
-                && (self.original
-                    || self
-                        .mails
-                        .get(self.selected)
-                        .is_some_and(|m| m.html.is_some())),
+                && (self.original || self.mails.get(self.selected).is_some_and(|m| m.has_html())),
         }
     }
 
@@ -165,6 +165,25 @@ impl Nimbra {
     /// Nimbra › Check for Updates…, and the button in Settings › About: checks now, even
     /// with automatic updates off, and says what it found.
     pub(super) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        // The sample shows what a check says when there is nothing newer, after a moment
+        // of checking.
+        if self.is_demo() {
+            self.update_progress = Some(checking());
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1400))
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this.update_progress == Some(checking()) {
+                        this.show_up_to_date(cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
         if !crate::update::enabled() {
             self.update_status = Some("This build doesn’t update itself.".into());
             self.notice = Some(
@@ -190,6 +209,10 @@ impl Nimbra {
         }
         self.update_checking = true;
         self.update_status = Some("Checking for updates…".into());
+        // Asked for: the card says so at once, and turns into the download, or the answer.
+        if told {
+            self.update_progress = Some(checking());
+        }
         cx.notify();
         let reporter = crate::update::Reporter::default();
         // How far a download has got, read a few times a second while the check runs.
@@ -201,7 +224,8 @@ impl Nimbra {
                     .await;
                 let now = polled.lock().ok().and_then(|p| p.clone());
                 let checking = this.update(cx, |this, cx| {
-                    if this.update_checking && this.update_progress != now {
+                    // Nothing downloading yet: the card keeps saying it is checking.
+                    if this.update_checking && now.is_some() && this.update_progress != now {
                         this.update_progress = now;
                         cx.notify();
                     }
@@ -233,11 +257,9 @@ impl Nimbra {
                     }
                     Ok(None) => {
                         this.update_status = Some("Nimbra is up to date.".into());
+                        // Said in the card an update shows in, as asked for.
                         if told {
-                            this.notice = Some(
-                                format!("Nimbra is up to date ({}).", env!("CARGO_PKG_VERSION"))
-                                    .into(),
-                            );
+                            this.show_up_to_date(cx);
                         }
                     }
                     // Offline, or a download that was not right: tried again later.
@@ -258,8 +280,9 @@ impl Nimbra {
         true
     }
 
-    /// The first run of a new version opens its release notes in the browser, once. Only
-    /// builds that update themselves keep track, so other builds never open them.
+    /// A new version offers its release notes in the sidebar, at every launch until they
+    /// are opened or dismissed (only then is it marked as seen). Only builds that update
+    /// themselves keep track, so other builds never do.
     pub(super) fn greet_new_version(&mut self, cx: &mut Context<Self>) {
         if !crate::update::enabled() {
             return;
@@ -271,10 +294,34 @@ impl Nimbra {
         let used_before = !self.settings.accounts.is_empty();
         if crate::update::first_run_after_update(&self.settings.last_version, current, used_before)
         {
-            cx.open_url(&crate::update::release_notes(current));
+            self.just_updated = Some(current.to_string());
+        } else {
+            // A new install: nothing to tell, and nothing to tell later either.
+            self.settings.last_version = current.to_string();
+            self.save_settings(cx);
         }
-        self.settings.last_version = current.to_string();
+    }
+
+    /// The sidebar's link to what is new: opens the release notes and goes for good.
+    pub(super) fn read_release_notes(&mut self, cx: &mut Context<Self>) {
+        if let Some(version) = self.just_updated.take() {
+            cx.open_url(&crate::update::release_notes(&version));
+            self.release_notes_seen(version, cx);
+        }
+    }
+
+    /// The sidebar's link to what is new, dismissed unread: gone for good too.
+    pub(super) fn dismiss_release_notes(&mut self, cx: &mut Context<Self>) {
+        if let Some(version) = self.just_updated.take() {
+            self.release_notes_seen(version, cx);
+        }
+    }
+
+    /// Marks `version` as seen, so the sidebar stops offering its release notes.
+    fn release_notes_seen(&mut self, version: String, cx: &mut Context<Self>) {
+        self.settings.last_version = version;
         self.save_settings(cx);
+        cx.notify();
     }
 
     /// The sidebar's Restart: quits, and the new version opens in this one's place.
@@ -392,6 +439,19 @@ impl Nimbra {
     /// mail, it is written from the account the mail is in, in the window it was clicked in
     /// (`host`; `None` is the main window); from elsewhere, the default.
     pub(super) fn open_mailto(
+        &mut self,
+        link: &str,
+        account: Option<String>,
+        host: Option<gpui::AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        // In the composer of the window it is written in (`desk.rs`).
+        self.on_desk(host, cx, |this, cx| {
+            this.open_mailto_here(link, account, host, cx)
+        });
+    }
+
+    fn open_mailto_here(
         &mut self,
         link: &str,
         account: Option<String>,
@@ -729,8 +789,27 @@ impl Nimbra {
             version: version.to_string(),
             stage: crate::update::Stage::Ready,
         };
-        self.update_progress = Some(ready.clone());
         let seconds = (4. + update_notice(version).chars().count() as f32 / 25.).min(20.);
+        self.show_update_card(ready, seconds, cx);
+    }
+
+    /// "Already up to date", in the update's card, for a few seconds.
+    pub(super) fn show_up_to_date(&mut self, cx: &mut Context<Self>) {
+        let current = crate::update::Progress {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            stage: crate::update::Stage::Current,
+        };
+        self.show_update_card(current, 3.5, cx);
+    }
+
+    /// Shows `ready` in the update's card at the bottom of the window for `seconds`.
+    fn show_update_card(
+        &mut self,
+        ready: crate::update::Progress,
+        seconds: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_progress = Some(ready.clone());
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_secs_f32(seconds))
@@ -747,6 +826,20 @@ impl Nimbra {
         cx.notify();
     }
 }
+
+/// The update's card while a check that was asked for reads the feed.
+fn checking() -> crate::update::Progress {
+    crate::update::Progress {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        stage: crate::update::Stage::Checking,
+    }
+}
+
+/// What the update's card says while it checks.
+pub(super) const CHECKING: &str = "Checking for updates…";
+
+/// What the update's card says when asked and there is nothing newer.
+pub(super) const UP_TO_DATE: &str = "Already up to date";
 
 /// What the update's card says once the new version is ready (beside its Restart button).
 pub(super) fn update_notice(version: &str) -> SharedString {

@@ -70,6 +70,39 @@ impl From<Row> for Mail {
 }
 
 impl Mail {
+    /// Whether this is the sample data's draft, listed in Drafts (and nowhere else) when
+    /// the app shows the sample data.
+    pub fn is_sample_draft(&self) -> bool {
+        self.id.is_none() && self.labels.iter().any(|l| l == SAMPLE_DRAFT_LABEL)
+    }
+
+    /// The subject to show: "Untitled" when it has none (a draft just begun, say), also
+    /// in place of the "(no subject)" a listing may have put there.
+    pub fn shown_subject(&self) -> SharedString {
+        match self.subject.trim() {
+            "" | "(no subject)" => "Untitled".into(),
+            _ => self.subject.clone().into(),
+        }
+    }
+
+    /// Whether the row names someone: not when it has no name or address (a draft with no
+    /// recipients yet), whatever a listing put there instead.
+    pub fn names_someone(&self) -> bool {
+        !matches!(self.sender.trim(), "" | "Unknown sender")
+    }
+
+    /// The name a row shows: in Drafts, "Draft" for one with no recipients yet; elsewhere
+    /// "Unknown sender" when there is no name or address.
+    pub fn shown_sender(&self, drafts: bool) -> SharedString {
+        if self.names_someone() {
+            self.sender.trim().to_string().into()
+        } else if drafts {
+            "Draft".into()
+        } else {
+            "Unknown sender".into()
+        }
+    }
+
     /// A list row for a real thread. The messages are filled in by [`Row::fill`].
     pub fn from_summary(summary: mail::Summary) -> Self {
         Row::from_summary(summary).into()
@@ -82,6 +115,12 @@ impl Mail {
             self.time = time.into();
             self.yesterday = earlier;
         }
+    }
+
+    /// Whether any message of the thread has HTML of its own, so the original view has
+    /// something to show.
+    pub fn has_html(&self) -> bool {
+        self.html.is_some() || self.earlier.iter().any(|e| e.html.is_some())
     }
 
     /// An earlier message's avatar colour, initials and time label.
@@ -102,9 +141,14 @@ impl Mail {
 }
 
 /// Combines a freshly fetched mailbox listing with what is already in memory (the
-/// engine's `listing::merge`).
+/// engine's `listing::merge`, which also reads again a draft thread whose date moved).
 pub fn merge(cached: &[Mail], fresh: Vec<Mail>) -> Vec<Mail> {
     nimbra_core::listing::merge(cached, fresh)
+}
+
+/// Whether a thread has a draft in it (Gmail's DRAFT label on the thread).
+pub fn has_draft(mail: &Mail) -> bool {
+    mail.labels.iter().any(|label| label == "DRAFT")
 }
 
 /// Up to two initials: "Mira Kovač" gives "MK", "stripe" gives "S".
@@ -132,19 +176,23 @@ pub fn tone_for(name: &str) -> Tone {
     TONES[hash as usize % TONES.len()]
 }
 
-/// A short local time label, and whether it falls before today.
+/// A short label for a time, as the Mac shows times (`when`), and whether it falls before
+/// today. Within the last day it is the time, as Gmail shows it, then the weekday within
+/// the week, then the date.
 fn format_time(timestamp_ms: i64) -> (String, bool) {
     use chrono::{Local, TimeZone};
     let Some(when) = Local.timestamp_millis_opt(timestamp_ms).single() else {
         return (String::new(), true);
     };
-    let days = (Local::now().date_naive() - when.date_naive()).num_days();
+    let now = Local::now();
+    let days = (now.date_naive() - when.date_naive()).num_days();
+    let within_a_day = days == 0 || (days == 1 && now - when < chrono::TimeDelta::hours(24));
     let label = match days {
-        0 => when.format("%-H:%M"),
-        1..=6 => when.format("%a"),
-        _ => when.format("%b %-d"),
+        _ if within_a_day => crate::when::local(when, crate::when::TIME),
+        1..=6 => crate::when::local(when, crate::when::WEEKDAY),
+        _ => crate::when::local(when, crate::when::DAY_MONTH),
     };
-    (label.to_string(), days != 0)
+    (label, days != 0)
 }
 
 fn mail(
@@ -179,6 +227,17 @@ fn person(name: &str, address: &str) -> mail::Person {
     }
 }
 
+/// A sample attachment. Opening it needs an account, which sample mail has not.
+fn attachment(name: &str, mime: &str, size: u64) -> mail::Attachment {
+    mail::Attachment {
+        message_id: String::new(),
+        attachment_id: format!("sample-{name}"),
+        name: name.into(),
+        mime: mime.into(),
+        size,
+    }
+}
+
 fn paragraphs(items: &[&'static str]) -> Vec<Block> {
     rich::from_text(items.iter().map(|p| p.to_string()).collect())
 }
@@ -207,7 +266,75 @@ const SAMPLE_HTML: &str = r#"<html><head><meta name="color-scheme" content="ligh
 --color-rose:   #ff7ab6;</pre>
                 <p>Thanks,<br>Elena</p></div></body></html>"#;
 
+/// The sample hero thread in HTML, one email per message, each styled its own way, so the
+/// original view's messages can be told apart.
+const MIRA_FIRST_HTML: &str = r#"<html><head><style>.card{border:1px solid #e3e0f5;border-radius:12px;padding:16px 20px;font-family:Georgia,serif}
+                h1{font-size:20px;color:#5b47e0;margin:0 0 8px}</style></head>
+                <body><div class="card"><h1>Q4 launch plan: first pass</h1>
+                <p>First pass of the deck. Timeline still says <b>Nov 28</b>, fixing now.</p>
+                <p>Draft is here: <a href="https://example.com/q4-launch-plan">q4-launch-plan</a></p>
+                <p>Mira</p></div></body></html>"#;
+
+const JONAH_HTML: &str = r#"<div style="font-family:-apple-system,sans-serif">
+                <p>Numbers look right to me. Looping Luan in for final sign-off.</p>
+                <table cellpadding="6" style="border-collapse:collapse"><tr style="background:#eef7f2"><th align="left">Line</th><th align="right">Q4</th></tr>
+                <tr><td>Paid ads</td><td align="right">€18,000</td></tr><tr><td>Events</td><td align="right">€9,500</td></tr></table>
+                <p>The only open question on my side is the <i>embargo date</i>.</p>
+                <p style="color:#6b7280">Jonah Reyes · Northwind Studio</p></div>"#;
+
+const MIRA_LATEST_HTML: &str = r#"<html><head><meta name="color-scheme" content="light dark">
+                <style>body{font-family:-apple-system,sans-serif}.note{background:#fff6e5;border-left:3px solid #ffb86b;padding:10px 14px}
+                @media (prefers-color-scheme: dark){.note{background:#3a2f1f}}</style></head>
+                <body><p>Hi Luan,</p>
+                <p>Final deck is attached with the updated timeline. We pushed the public launch to <b>December 9</b> so the new onboarding flow gets one more round of testing. Budget stays exactly where it was.</p>
+                <div class="note">Two things before Friday: the pricing tiers on slide 14, and a date for the press embargo.</div>
+                <p>Thanks,<br>Mira</p></body></html>"#;
+
+/// The message that started the moodboard thread.
+const MOODBOARD_ASK_HTML: &str = r#"<p>Hi Elena,</p>
+                <p>Could you pull a few references for the <b>wallpaper</b> and the serif? Anything with an
+                aurora feel is welcome.</p><p>Luan</p>"#;
+
 pub fn inbox() -> Vec<Mail> {
+    let mut mails = sample_threads();
+    for m in &mut mails {
+        let (address, authenticity) = sample_sender(&m.sender);
+        m.sender_address = address.into();
+        m.authenticity = authenticity;
+        if m.header.from.address == address {
+            m.header.authenticity = authenticity;
+        }
+        // Whether its messages carry files, as a listed row says. The rich sample's latest
+        // message shows two, drawn by the reading pane (`sample_files`).
+        m.has_attachments = Some(
+            m.rich
+                || !m.header.attachments.is_empty()
+                || m.earlier.iter().any(|e| !e.header.attachments.is_empty()),
+        );
+    }
+    mails
+}
+
+/// Who each sample thread is from, for their picture: the companies' mail and that of the
+/// people with a Gravatar passes DMARC.
+fn sample_sender(name: &str) -> (&'static str, mail::Authenticity) {
+    use mail::Authenticity::{Pass, Unknown};
+    match name {
+        "Mira Kovač" => ("mira@northwind.studio", Pass),
+        "Jonah Reyes" => ("jonah@northwind.studio", Pass),
+        "Ana Petrović" => ("ana@example.com", Unknown),
+        "Elena Brooks" => ("elena@example.com", Pass),
+        "Daniel Osei" => ("daniel@example.com", Unknown),
+        "Stripe" => ("payouts@stripe.example", Pass),
+        "Linear" => ("notifications@linear.example", Pass),
+        "Figma" => ("comments@figma.example", Pass),
+        "Google Calendar" => ("calendar@google.example", Pass),
+        "Notion" => ("notify@mail.notion.so", Pass),
+        _ => ("", Unknown),
+    }
+}
+
+fn sample_threads() -> Vec<Mail> {
     vec![
         {
             let mut m = mail(
@@ -229,11 +356,14 @@ pub fn inbox() -> Vec<Mail> {
                     person("Jonah Reyes", "jonah@northwind.studio"),
                 ],
                 cc: vec![person("", "launch@northwind.studio")],
+                bcc: Vec::new(),
                 reply_to: None,
                 date_ms: 0,
                 attachments: Vec::new(),
                 unsubscribe: None,
                 message_id: String::new(),
+                authenticity: mail::Authenticity::Unknown,
+                own_copy: false,
             };
             m.participants = "Mira, Jonah and you · 3 messages".into();
             m.sample = vec![(Tone::Mint, "Yesterday"), (Tone::Violet, "Tue")];
@@ -246,7 +376,20 @@ pub fn inbox() -> Vec<Mail> {
                         "The only open question on my side is the embargo date.",
                     ]),
                     expanded: false,
-                    header: Header::default(),
+                    header: Header {
+                        attachments: vec![attachment(
+                            "Q4-budget.xlsx",
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            48_200,
+                        )],
+                        from: person("Jonah Reyes", "jonah@northwind.studio"),
+                        to: vec![
+                            person("Luan Gjokaj", "luan@example.com"),
+                            person("Mira Kovač", "mira@northwind.studio"),
+                        ],
+                        ..Header::default()
+                    },
+                    html: Some(JONAH_HTML.into()),
                 },
                 Earlier {
                     sender: "Mira Kovač".into(),
@@ -257,7 +400,12 @@ pub fn inbox() -> Vec<Mail> {
                         "Draft is here: https://example.com/q4-launch-plan",
                     ]),
                     expanded: false,
-                    header: Header::default(),
+                    header: Header {
+                        from: person("Mira Kovač", "mira@northwind.studio"),
+                        to: vec![person("Jonah Reyes", "jonah@northwind.studio")],
+                        ..Header::default()
+                    },
+                    html: Some(MIRA_FIRST_HTML.into()),
                 },
             ]
             .into();
@@ -268,6 +416,7 @@ pub fn inbox() -> Vec<Mail> {
                 "Two things before Friday: the pricing tiers on slide 14, and a date for the press embargo.",
                 "Thanks,\nMira",
             ]).into();
+            m.html = Some(MIRA_LATEST_HTML.into());
             m
         },
         {
@@ -362,7 +511,31 @@ pub fn inbox() -> Vec<Mail> {
             );
             m.thread = Some("2".into());
             m.yesterday = true;
-            // An HTML message, to exercise the rich-text viewer.
+            m.participants = "Elena and you · 2 messages".into();
+            m.sample = vec![(Tone::Graphite, "Mon")];
+            m.earlier = vec![Earlier {
+                sender: "Luan Gjokaj".into(),
+                snippet: "Could you pull a few references for the wallpaper?".into(),
+                blocks: rich::from_html(MOODBOARD_ASK_HTML),
+                expanded: false,
+                header: Header {
+                    from: person("Luan Gjokaj", "luan@example.com"),
+                    to: vec![person("Elena Brooks", "elena@example.com")],
+                    ..Header::default()
+                },
+                html: Some(MOODBOARD_ASK_HTML.into()),
+            }]
+            .into();
+            // An HTML message with attachments, to exercise the rich-text viewer.
+            m.header = Header {
+                from: person("Elena Brooks", "elena@example.com"),
+                to: vec![person("Luan Gjokaj", "luan@example.com")],
+                attachments: vec![
+                    attachment("aurora-wallpaper.png", "image/png", 2_480_000),
+                    attachment("moodboard.pdf", "application/pdf", 6_120_000),
+                ],
+                ..Header::default()
+            };
             m.body = rich::from_html(SAMPLE_HTML).into();
             m.html = Some(SAMPLE_HTML.into());
             m
@@ -430,8 +603,103 @@ pub fn inbox() -> Vec<Mail> {
             m.body = paragraphs(&["12 pages updated and 4 new comments in Roadmap 2027."]).into();
             m
         },
+        // Listed in Drafts only (`Mail::is_sample_draft`): a reply being written, saved as
+        // the composer saves it, with the message it answers quoted under it.
+        {
+            let mut m = mail(
+                "Daniel Osei",
+                "DO",
+                Tone::Graphite,
+                "Re: Contract v3",
+                "Thanks Daniel, I will countersign this afternoon.",
+                "Wed",
+            );
+            m.yesterday = true;
+            m.labels = vec![SAMPLE_DRAFT_LABEL.into()];
+            m.participants = "Daniel and you · 2 messages".into();
+            m.header = Header {
+                from: person("Luan Gjokaj", "luan@example.com"),
+                to: vec![person("Daniel Osei", "daniel@example.com")],
+                own_copy: true,
+                ..Header::default()
+            };
+            m.sample = vec![(Tone::Graphite, "Wed")];
+            m.earlier = vec![Earlier {
+                sender: "Daniel Osei".into(),
+                snippet: "Clause 4.2 is updated per legal. Ready to countersign when you are."
+                    .into(),
+                blocks: paragraphs(&[
+                    "Clause 4.2 is updated per legal. Ready to countersign when you are.",
+                ]),
+                expanded: false,
+                header: Header {
+                    from: person("Daniel Osei", "daniel@example.com"),
+                    to: vec![person("Luan Gjokaj", "luan@example.com")],
+                    ..Header::default()
+                },
+                html: None,
+            }]
+            .into();
+            let html = nimbra_core::composing::message_html(
+                "Thanks Daniel, I will countersign this afternoon.<br><br>Luan",
+                None,
+                Some(
+                    "On Wed, 25 Nov 2026 at 16:20, Daniel Osei <daniel@example.com> wrote:\n\
+                     > Clause 4.2 is updated per legal. Ready to countersign when you are.\n\
+                     >\n\
+                     > Daniel Osei\n\
+                     > Legal, Northwind Studio",
+                ),
+            );
+            m.body = rich::from_html(&html).into();
+            m.html = Some(html);
+            m
+        },
     ]
 }
+
+/// The sample data's scheduled messages (Scheduled's rows with NIMBRA_DEMO=1): each draft,
+/// in how many days it sends and at what hour.
+pub fn sample_scheduled() -> Vec<(mail::Draft, i64, u32)> {
+    let draft = |id: &str, to: &str, subject: &str, body: &str| mail::Draft {
+        id: id.into(),
+        thread_id: String::new(),
+        to: to.into(),
+        cc: String::new(),
+        bcc: String::new(),
+        attachments: Vec::new(),
+        subject: subject.into(),
+        body: body.into(),
+        quoted: None,
+        html: None,
+        reply: None,
+    };
+    vec![
+        (
+            draft(
+                "sample-scheduled-1",
+                "Mira Kovač <mira@northwind.studio>",
+                "Launch notes for Monday",
+                "Hi Mira,\n\nHere are the launch notes for Monday: the pricing tiers are final, and the press embargo lifts at 9:00.\n\nLuan",
+            ),
+            1,
+            9,
+        ),
+        (
+            draft(
+                "sample-scheduled-2",
+                "Daniel Osei <daniel@example.com>, Elena Park <elena@example.com>",
+                "Quarterly review agenda",
+                "Hi both,\n\nAgenda for the review: roadmap, hiring, and the Q1 budget. Thirty minutes each.\n\nLuan",
+            ),
+            4,
+            14,
+        ),
+    ]
+}
+
+/// The label that keeps the sample draft in Drafts and out of the other sample mailboxes.
+const SAMPLE_DRAFT_LABEL: &str = "DRAFT";
 
 /// (icon, label, hint, key, section header shown above this row)
 pub const COMMANDS: &[(&str, &str, &str, &str, Option<&str>)] = &[
@@ -460,3 +728,62 @@ pub const COMMANDS: &[(&str, &str, &str, &str, Option<&str>)] = &[
         None,
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_draft_saved_again_is_read_again_though_its_snippet_and_count_are_the_same() {
+        let row = |at: i64, loaded: bool, labels: &[&str], body: &'static str| {
+            let mut m = mail("Ana", "A", Tone::Mint, "Plan", "1x PLA", "11:50");
+            m.row.id = Some("t1".into());
+            m.row.timestamp_ms = at;
+            m.row.thread = Some("4".into());
+            m.row.loaded = loaded;
+            m.row.labels = labels.iter().map(|l| l.to_string()).collect();
+            m.row.body = paragraphs(&[if body.is_empty() { "1x PLA" } else { body }]).into();
+            m
+        };
+        let kept = [row(1_000, true, &["DRAFT"], "1x PLA")];
+        // Saved again: a later date, the same snippet and count. Read again.
+        let merged = merge(&kept, vec![row(61_000, false, &["DRAFT"], "")]);
+        assert!(!merged[0].loaded);
+        // Not saved again: what was read stays.
+        let merged = merge(&kept, vec![row(1_000, false, &["DRAFT"], "")]);
+        assert!(merged[0].loaded);
+        // Not a draft: as before (the date alone never drops what was read).
+        let kept = [row(1_000, true, &["INBOX"], "1x PLA")];
+        assert!(merge(&kept, vec![row(61_000, false, &["INBOX"], "")])[0].loaded);
+    }
+
+    #[test]
+    fn an_empty_draft_shows_placeholders() {
+        let mut m = inbox().remove(0);
+        m.row.subject = "  ".into();
+        m.row.sender = String::new();
+        assert_eq!(m.shown_subject(), "Untitled");
+        assert_eq!(m.shown_sender(true), "Draft");
+        assert_eq!(m.shown_sender(false), "Unknown sender");
+        m.row.sender = "Unknown sender".into();
+        m.row.subject = "(no subject)".into();
+        assert_eq!(m.shown_subject(), "Untitled");
+        assert_eq!(m.shown_sender(true), "Draft");
+        m.row.subject = "Plan".into();
+        m.row.sender = "Ana".into();
+        assert_eq!(m.shown_subject(), "Plan");
+        assert_eq!(m.shown_sender(true), "Ana");
+    }
+
+    #[test]
+    fn a_thread_has_an_original_when_any_message_has_html() {
+        let mut m = inbox().remove(0);
+        assert!(m.has_html());
+        m.html = None;
+        assert!(m.has_html(), "its earlier messages have");
+        for e in m.earlier.iter_mut() {
+            e.html = None;
+        }
+        assert!(!m.has_html());
+    }
+}
